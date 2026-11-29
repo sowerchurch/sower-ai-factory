@@ -12,13 +12,13 @@ service = importlib.util.module_from_spec(spec); spec.loader.exec_module(service
 
 
 class ServiceTests(unittest.TestCase):
-    def test_timer_render_matches_five_minute_template(self):
+    def test_timer_render_matches_one_minute_template(self):
         template = (SCRIPT.parents[1] / "templates/systemd/sower-ai-factory.timer").read_text()
         self.assertEqual(service.render_timer(), template)
-        self.assertIn("OnBootSec=300\n", template)
-        self.assertIn("OnUnitInactiveSec=300\n", template)
+        self.assertIn("OnBootSec=60\n", template)
+        self.assertIn("OnUnitInactiveSec=60\n", template)
 
-    def test_install_upgrades_exact_legacy_timer_but_rejects_custom_timer(self):
+    def test_install_upgrades_exact_300_second_timer_but_rejects_custom_timer(self):
         with tempfile.TemporaryDirectory() as t:
             root = Path(t); env = {"XDG_CONFIG_HOME": str(root / "config")}
             timer = root / "config/systemd/user/sower-ai-factory.timer"

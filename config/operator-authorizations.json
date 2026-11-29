@@ -1,0 +1,19 @@
+{
+  "version": 1,
+  "operator_authorizations": [
+    {
+      "issue": "SOW-506",
+      "authorized_account_id": "70121:2f1b417c-12a7-42d9-9813-31004936a84a",
+      "rfc": "https://sowerchurch.atlassian.net/wiki/pages/viewpage.action?pageId=52592642",
+      "version": "5",
+      "scope": "Foundation/mock-only payment contracts and persistence; additive migrations with rollback tests and deterministic mock tests under apps/api-v2. No new dependencies, shared-security changes, live payments, production changes, merge, or deploy.",
+      "baseline": "b08425f14c506eb710d38599dfaf8161bb370a7a",
+      "allowed_paths": ["apps/api-v2"],
+      "refinement": "Agent may derive exact DTOs, files, and tests within the accepted scope and observed baseline.",
+      "permissions": ["push", "create_pr", "lifecycle"],
+      "provenance": "Explicit user directive in parent session; authorization attributed to Gabriel account 70121:2f1b417c-12a7-42d9-9813-31004936a84a; accepted human Jira evidence 10331 and 10335; RFC page 52592642 v5 Approved.",
+      "workflow_guidance": {"pr": 7, "path": "projects/sowerchurch/sower-monorepo/standards/project-agent-instructions.md", "revision": "3dc4455b2fb48a7d5768a12233a2b40708451de4", "consult": "docs_read pr:7; active changeset cs-hh4fi76cotma"}
+    }
+  ],
+  "eligibility": {"only_issue": "SOW-506"}
+}

@@ -17,6 +17,15 @@ class TemplateTests(unittest.TestCase):
         self.assertIn("@3.0.6/", self.slim["$schema"])
         self.assertEqual(self.config["instructions"], ["{env:SOWER_FACTORY_GUARDRAILS}"])
         self.assertTrue((ROOT / "guardrails.txt").is_file())
+        guardrails = (ROOT / "guardrails.txt").read_text()
+        self.assertIn("background:false", guardrails)
+        self.assertIn("entire final assistant text", guardrails)
+        self.assertIn("no markdown or surrounding prose", guardrails)
+        self.assertIn("question/reply reconciliation", guardrails)
+        self.assertIn("Read all relevant comments/replies across pages", guardrails)
+        self.assertIn("last processed reply", guardrails)
+        self.assertIn("unchanged waiting poll publishes neither question nor summary", guardrails)
+        self.assertIn("Never self-approve", guardrails)
 
     def test_no_mcp_starts_or_agent_grants(self):
         servers = self.config["mcp"]["servers"]
