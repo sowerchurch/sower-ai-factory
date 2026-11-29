@@ -4,7 +4,7 @@ INSTALL_DIR ?=
 .PHONY: help install check run test
 
 help:
-	@printf '%s\n' 'make install  Install the setup-only factory bundle (does not run Jira/OpenCode)' 'make check    Compare installed files with templates (read-only)' 'make run PROJECT_DIR=...  Manually launch supervised OpenCode profile' 'make test     Run unit tests'
+	@printf '%s\n' 'make install  Install bundle and isolated Companion/guardrails (does not run Jira/OpenCode)' 'make check    Compare installed files with templates (read-only; offline)' 'make run PROJECT_DIR=...  Manually launch supervised OpenCode profile' 'make test     Run unit tests'
 	@printf '%s\n' 'Setup README: README.md'
 
 install:

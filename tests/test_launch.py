@@ -39,7 +39,7 @@ class LaunchTests(unittest.TestCase):
         self.exec_call = executable, argv, env
 
     def invoke(self, profile_override=None, **kwargs):
-        defaults = dict(environ=self.env, which=lambda name, path=None: "/usr/bin/opencode",
+        defaults = dict(environ=self.env, which=lambda name, path=None: "/usr/bin/" + name,
                         run=self.runner, execvpe=self.exec, geteuid=lambda: 1000,
                         chdir=lambda path: setattr(self, "changed_to", path))
         defaults.update(kwargs)
@@ -56,6 +56,9 @@ class LaunchTests(unittest.TestCase):
         self.assertEqual(self.exec_call[2]["OPENCODE_CONFIG_DIR"], str(self.profile / "opencode"))
         self.assertEqual(self.exec_call[2]["SOWER_FACTORY_GUARDRAILS"],
                          str(self.profile / "opencode/guardrails.txt"))
+        self.assertEqual(self.exec_call[2]["SOWER_COMPANION_HOME"], str(self.profile / "companion/home"))
+        self.assertEqual(self.exec_call[2]["SOWER_COMPANION_CONFIG"], str(self.profile / "companion/config.yaml"))
+        self.assertEqual(self.exec_call[2]["SOWER_COMPANION_BIN"], "/usr/bin/companion")
 
     def test_version_gate_and_debug_lookup_gate(self):
         with self.assertRaises(launcher.LaunchError):

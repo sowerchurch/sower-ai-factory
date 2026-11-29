@@ -82,6 +82,12 @@ def launch(project_dir, profile_override=None, *, environ=None, which=shutil.whi
     env["XDG_CONFIG_HOME"] = str(profile)
     env["OPENCODE_CONFIG_DIR"] = str(config_dir)
     env["SOWER_FACTORY_GUARDRAILS"] = str(config_dir / "guardrails.txt")
+    companion_root = profile / "companion"
+    env["SOWER_COMPANION_HOME"] = str(companion_root / "home")
+    env["SOWER_COMPANION_CONFIG"] = str(companion_root / "config.yaml")
+    local_companion = companion_root / "bin" / "companion"
+    env["SOWER_COMPANION_BIN"] = str(local_companion if local_companion.is_file()
+                                      else (which("companion", path=env.get("PATH")) or "companion"))
     paths = run([executable, "debug", "paths", "config"], cwd=str(project), env=env,
                 capture_output=True, text=True, check=False)
     if paths.returncode:

@@ -1,0 +1,3 @@
+[submodule "guardrails"]
+	path = guardrails
+	url = https://github.com/sowerchurch/sower-ai-guardrails.git

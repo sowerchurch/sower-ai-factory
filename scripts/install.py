@@ -1,15 +1,84 @@
 #!/usr/bin/env python3
-"""Safely install or compare the portable factory configuration bundle."""
+"""Safely install or compare the portable factory bundle and isolated Companion."""
 import argparse
 import os
 from pathlib import Path
 import stat
+import shutil
+import subprocess
 import sys
 import tempfile
 
 
 class InstallError(Exception):
     pass
+
+
+GUARDRAILS_URL = "https://github.com/sowerchurch/sower-ai-guardrails.git"
+COMPANION_URL = GUARDRAILS_URL
+COMPANION_VERSION = "v0.2.0"
+
+
+def bootstrap(destination, factory_root, *, which=shutil.which, run=subprocess.run,
+              environ=None):
+    """Initialize the pinned guardrails and an isolated Companion store."""
+    env = dict(os.environ if environ is None else environ)
+    guardrails = Path(factory_root) / "guardrails"
+    try:
+        if (guardrails / ".git").exists():
+            status = run(["git", "-C", str(guardrails), "status", "--porcelain"],
+                         check=False, capture_output=True, text=True)
+            if status.returncode:
+                raise InstallError("could not inspect guardrails submodule status")
+            if status.stdout.strip():
+                raise InstallError("guardrails submodule is dirty; refusing to overwrite")
+        run(["git", "submodule", "update", "--init", "--", "guardrails"],
+            cwd=str(factory_root), check=True, capture_output=True, text=True)
+    except (OSError, subprocess.CalledProcessError) as exc:
+        raise InstallError("could not initialize guardrails submodule") from exc
+    profile = Path(destination).expanduser().absolute()
+    companion = profile / "companion"
+    home, config = companion / "home", companion / "config.yaml"
+    binary_dir, local_binary = companion / "bin", companion / "bin" / "companion"
+    for path in (companion, home, config, binary_dir, local_binary):
+        _reject_symlink_components(path)
+    if config.exists() and not stat.S_ISREG(config.lstat().st_mode):
+        raise InstallError("Companion config is not a regular file")
+    if local_binary.exists() and not stat.S_ISREG(local_binary.lstat().st_mode):
+        raise InstallError("Companion binary is not a regular file")
+    if config.exists():
+        executable = str(local_binary) if local_binary.is_file() else which("companion", path=env.get("PATH"))
+        if not executable:
+            raise InstallError("Companion executable is required to verify existing config")
+        try:
+            remote = run([executable, "--home", str(home), "--config", str(config),
+                          "config", "get", "remote"], check=True, capture_output=True, text=True)
+        except (OSError, subprocess.CalledProcessError) as exc:
+            raise InstallError("could not verify existing Companion remote") from exc
+        if (remote.stdout or "").strip() != COMPANION_URL:
+            raise InstallError("Companion config exists for a different store; refusing to repoint")
+    elif home.exists() and any(home.iterdir()):
+        raise InstallError("Companion home is nonempty without config; refusing to reuse unknown store")
+    companion.mkdir(mode=0o700, parents=True, exist_ok=True)
+    home.mkdir(mode=0o700, exist_ok=True)
+    executable = str(local_binary) if local_binary.is_file() else which("companion", path=env.get("PATH"))
+    if not executable:
+        if local_binary.exists():
+            raise InstallError("Companion binary already exists; refusing to overwrite")
+        binary_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        install_env = dict(env, GOBIN=str(binary_dir))
+        try:
+            run(["go", "install", "github.com/repocompanion/companion/cmd/companion@" +
+                 COMPANION_VERSION], env=install_env, check=True)
+        except (OSError, subprocess.CalledProcessError) as exc:
+            raise InstallError("Companion install failed (Go 1.27.3+ required)") from exc
+        executable = str(local_binary)
+    if not config.exists():
+        try:
+            run([executable, "--home", str(home), "--config", str(config), "init",
+                 "--remote", COMPANION_URL], check=True)
+        except (OSError, subprocess.CalledProcessError) as exc:
+            raise InstallError("could not initialize isolated Companion store") from exc
 
 
 def _reject_symlink_components(path):
@@ -129,13 +198,15 @@ def run(action, source, destination, *, allow_root=False):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="Install or check the setup-only factory bundle")
+    parser = argparse.ArgumentParser(description="Install or check the factory bundle")
     parser.add_argument("action", choices=("install", "check"))
     parser.add_argument("--destination", "--install-dir", dest="destination")
     args = parser.parse_args(argv)
     root = Path(__file__).resolve().parent.parent
     try:
         run(args.action, root / "templates", _destination(args.destination))
+        if args.action == "install":
+            bootstrap(_destination(args.destination), root)
     except (InstallError, OSError) as exc:
         print("install: " + (str(exc) or "operation failed"), file=sys.stderr)
         return 1

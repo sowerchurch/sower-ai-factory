@@ -1,10 +1,10 @@
 # Sower AI Factory setup
 
-Portable, supervised OpenCode setup based on the Sower developer profile. **This repository installs configuration only—not the Jira poller, recovery bridge, database or systemd services described in RFC 0018.** No Jira issues are created or modified.
+Portable, supervised OpenCode setup based on the Sower developer profile, with Sower guardrails and an isolated Companion documentation store. **This repository does not implement the Jira poller, recovery bridge, database or systemd services described in RFC 0018.** No Jira issues are created or modified.
 
 ## Install
 
-Prerequisites: Linux, Git, Make and Python 3.11+. Manual launch additionally requires OpenCode **2.2.2** on PATH. This is the version checked during setup; other releases have not been validated.
+Prerequisites: Linux, Git, Make, Python 3.11+, network access and Git access to the private `sowerchurch/sower-ai-guardrails` repository. If Companion is not already installed, Go **1.27.3+** is also required to install pinned Companion **v0.2.0**. Manual launch additionally requires OpenCode **2.2.2** on PATH. This is the version checked during setup; other releases have not been validated.
 
 ```sh
 git clone https://github.com/sowerchurch/sower-ai-factory.git
@@ -15,7 +15,25 @@ make check
 
 Run as your normal user, never with sudo. Installation defaults to `${XDG_CONFIG_HOME:-$HOME/.config}/sower-ai-factory`. Override it with `make install INSTALL_DIR=/absolute/private/path`.
 
-Files are created privately. Existing identical files are preserved; conflicting files cause failure without replacement. Installation performs no downloads, authentication, live-profile edits or service startup.
+Configuration files are created privately. Existing identical files are preserved; conflicting files cause failure without replacement. Installation does not edit your live OpenCode profile or start services. It uses your existing Git credentials; it does not set up authentication.
+
+### Guardrails and Companion
+
+`make install` also:
+
+1. Initializes the pinned [`guardrails/`](guardrails/) Git submodule from [`sowerchurch/sower-ai-guardrails`](https://github.com/sowerchurch/sower-ai-guardrails).
+2. Reuses Companion on PATH, or installs `github.com/repocompanion/companion/cmd/companion@v0.2.0` into the factory profile's `companion/bin` directory.
+3. Initializes a separate Companion home and configuration under the factory profile's `companion` directory, using the organization repository's GitHub remote.
+
+The submodule is a local, pinned reference. Companion manages its **own clone**, changesets and PRs independently; it does not use the submodule as its writable store. Updating the submodule does not update Companion's mirror, or vice versa. Neither your personal Companion store nor the previously initialized `~/.companion-sower` store is repointed.
+
+Installation now requires network access and may leave completed setup steps behind if a later download or initialization fails. Resolve the error and rerun; do not delete or overwrite a conflicting store. `make check` remains an offline configuration-template comparison, not a Companion health check.
+
+You can alternatively fetch the submodule at clone time:
+
+```sh
+git clone --recurse-submodules https://github.com/sowerchurch/sower-ai-factory.git
+```
 
 ## Manual activation
 
@@ -58,7 +76,7 @@ For Jira/RFC work:
 2. Grant only `atlassian` to the orchestrator through its Slim `mcps` list; leave coding workers without those grants.
 3. Use `/mcps` in the private OpenCode session to authenticate, then confirm connection status. Never commit tokens or share OAuth files.
 
-MCP calls still require approval by default. Companion requires the `companion` executable on PATH. Better Stack has an intentionally invalid placeholder URL; replace it with an independently obtained endpoint before enabling it. Supabase has no copied project query. GitHub, Supabase and Better Stack permissions remain denied until explicitly reviewed; enabling a server alone does not grant access. Do not enable production access for routine coding.
+MCP calls still require approval by default. The factory launcher supplies the Companion executable and isolated home/configuration paths to its MCP definition. Companion remains disabled until deliberately enabled in the installed profile; installing it does not connect the MCP or grant any agent access. Use `make run` so those paths are available, rather than attaching to your personal store. Better Stack has an intentionally invalid placeholder URL; replace it with an independently obtained endpoint before enabling it. Supabase has no copied project query. GitHub, Supabase and Better Stack permissions remain denied until explicitly reviewed; enabling a server alone does not grant access. Do not enable production access for routine coding.
 
 `make check` compares installed files against the templates. Deliberate local configuration changes appear as drift, and the installer refuses to overwrite them. Compare and update manually; there is no force flag.
 

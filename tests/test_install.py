@@ -141,6 +141,96 @@ class InstallerTests(unittest.TestCase):
         with self.assertRaises(installer.InstallError):
             self.install()
 
+    def test_bootstrap_isolated_companion_repeated_and_conflict(self):
+        calls, gobins = [], []
+        def fake_run(cmd, **kwargs):
+            calls.append(cmd)
+            if cmd[:3] == ["git", "-C", str(self.root / "factory" / "guardrails")]:
+                return mock.Mock(returncode=0, stdout="dirty" if dirty[0] else "")
+            if cmd[:3] == ["git", "submodule", "update"]:
+                return mock.Mock(returncode=0, stdout="")
+            if cmd[:2] == ["go", "install"]:
+                gobins.append(kwargs["env"]["GOBIN"])
+                binary = Path(kwargs["env"]["GOBIN"]) / "companion"
+                binary.write_text("mock")
+                return mock.Mock(returncode=0, stdout="")
+            if "config" in cmd and "get" in cmd:
+                return mock.Mock(returncode=0, stdout=remote[0])
+            elif "init" in cmd:
+                Path(cmd[cmd.index("--config") + 1]).write_text("remote: " + installer.COMPANION_URL)
+                remote[0] = installer.COMPANION_URL
+            return mock.Mock(returncode=0, stdout="")
+        factory = self.root / "factory"
+        factory.mkdir()
+        (factory / "guardrails" / ".git").parent.mkdir(parents=True)
+        (factory / "guardrails" / ".git").write_text("gitdir: ../.git/modules/guardrails")
+        dest = self.root / "profile"
+        dirty, remote = [False], [""]
+        installer.bootstrap(dest, factory, which=lambda *a, **k: None, run=fake_run, environ={})
+        self.assertIn(["go", "install", "github.com/repocompanion/companion/cmd/companion@v0.2.0"], calls)
+        self.assertEqual(gobins, [str(dest / "companion/bin")])
+        self.assertEqual((dest / "companion/config.yaml").read_text(), "remote: " + installer.COMPANION_URL)
+        self.assertIn("--remote", calls[-1])
+        self.assertEqual(calls[-1][-2:], ["--remote", installer.COMPANION_URL])
+        self.assertEqual(calls[-1][1:5], ["--home", str(dest / "companion/home"), "--config",
+                                         str(dest / "companion/config.yaml")])
+        installer.bootstrap(dest, factory, which=lambda *a, **k: None, run=fake_run, environ={})
+        self.assertEqual(sum("init" in c for c in calls), 1)
+        self.assertTrue((dest / "companion/home").is_dir())
+        remote[0] = "# " + installer.COMPANION_URL + "\nhttps://example.com/other.git"
+        with self.assertRaises(installer.InstallError):
+            installer.bootstrap(dest, factory, which=lambda *a, **k: None, run=fake_run, environ={})
+        remote[0] = installer.COMPANION_URL
+        dirty[0] = True
+        updates_before = sum(c[:3] == ["git", "submodule", "update"] for c in calls)
+        with self.assertRaises(installer.InstallError):
+            installer.bootstrap(dest, factory, which=lambda *a, **k: None, run=fake_run, environ={})
+        self.assertEqual(sum(c[:3] == ["git", "submodule", "update"] for c in calls), updates_before)
+
+    def test_bootstrap_reuses_path_and_rejects_symlink_and_unknown_home(self):
+        factory = self.root / "factory"
+        factory.mkdir()
+        dest = self.root / "profile"
+        home = dest / "companion" / "home"
+        home.mkdir(parents=True)
+        (home / "unknown").write_text("keep")
+        with self.assertRaises(installer.InstallError):
+            installer.bootstrap(dest, factory, which=lambda *a, **k: "/usr/bin/companion",
+                                run=lambda *a, **k: mock.Mock(returncode=0, stdout=""), environ={})
+        (home / "unknown").unlink()
+        calls = []
+        def run(cmd, **kwargs):
+            calls.append((cmd, kwargs))
+            if cmd[:3] == ["git", "-C", str(factory / "guardrails")]:
+                return mock.Mock(returncode=0, stdout="")
+            if "init" in cmd:
+                Path(cmd[cmd.index("--config") + 1]).write_text("created")
+            return mock.Mock(returncode=0, stdout="" if "init" in cmd else installer.COMPANION_URL)
+        installer.bootstrap(dest, factory, which=lambda *a, **k: "/usr/bin/companion", run=run, environ={})
+        init_call = next(cmd for cmd, _ in calls if "init" in cmd)
+        self.assertEqual(init_call[0], "/usr/bin/companion")
+        linked = dest / "companion" / "linkhome"
+        linked.symlink_to(home, target_is_directory=True)
+        (dest / "companion" / "home").rename(dest / "companion" / "original")
+        linked.rename(dest / "companion" / "home")
+        with self.assertRaises(installer.InstallError):
+            installer.bootstrap(dest, factory, which=lambda *a, **k: "/usr/bin/companion", run=run, environ={})
+
+    def test_empty_guardrails_does_not_check_parent_status(self):
+        factory = self.root / "factory"
+        factory.mkdir()
+        (factory / "guardrails").mkdir()
+        commands = []
+        def run(cmd, **kwargs):
+            commands.append(cmd)
+            if "init" in cmd:
+                Path(cmd[cmd.index("--config") + 1]).write_text("initialized")
+            return mock.Mock(returncode=0, stdout="")
+        installer.bootstrap(self.root / "profile", factory, which=lambda *a, **k: "/usr/bin/companion",
+                            run=run, environ={})
+        self.assertFalse(any("status" in command for command in commands))
+        self.assertIn(["git", "submodule", "update", "--init", "--", "guardrails"], commands)
+
 
 if __name__ == "__main__":
     unittest.main()

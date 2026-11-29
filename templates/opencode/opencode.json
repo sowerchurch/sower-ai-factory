@@ -50,7 +50,7 @@
       },
       "companion": {
         "type": "local",
-        "command": ["companion", "mcp"],
+        "command": ["{env:SOWER_COMPANION_BIN}", "--home", "{env:SOWER_COMPANION_HOME}", "--config", "{env:SOWER_COMPANION_CONFIG}", "mcp"],
         "enabled": false
       }
     }
