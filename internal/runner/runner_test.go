@@ -1,0 +1,543 @@
+package runner
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"github.com/sowerchurch/sower-ai-factory/internal/config"
+	"io"
+	"os"
+	"os/exec"
+	"os/signal"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+)
+
+func TestHelperProcess(t *testing.T) {
+	if os.Getenv("RUNNER_HELPER") != "1" {
+		return
+	}
+	if os.Getenv("RUNNER_MODE") == "sleep" || os.Getenv("RUNNER_MODE") == "ignore" {
+		if os.Getenv("RUNNER_MODE") == "ignore" {
+			signal.Ignore(syscall.SIGTERM)
+			child := exec.Command("sh", "-c", "trap '' TERM; sleep 30")
+			_ = child.Start()
+			time.Sleep(30 * time.Second)
+		} else {
+			time.Sleep(30 * time.Second)
+		}
+		os.Exit(0)
+	}
+	args := os.Args
+	idx := 0
+	for i, a := range args {
+		if a == "--" {
+			idx = i + 1
+			break
+		}
+	}
+	if idx == 0 || idx >= len(args) {
+		os.Exit(9)
+	}
+	p := args[len(args)-1]
+	rid := strings.Split(strings.Split(p, "run_id=")[1], ";")[0]
+	d := map[string]any{"version": 1, "run_id": rid, "outcome": "idle", "task": nil, "checkpoint": "ok"}
+	b, _ := json.Marshal(d)
+	ev := map[string]any{"type": "text", "part": map[string]any{"type": "text", "text": string(b)}}
+	mode := os.Getenv("RUNNER_MODE")
+	if mode == "waiting" {
+		d["outcome"] = "waiting"
+		b, _ = json.Marshal(d)
+		ev["part"].(map[string]any)["text"] = string(b)
+	}
+	if mode == "foreground" {
+		child := map[string]any{"type": "tool_use", "part": map[string]any{"type": "tool", "tool": "task", "state": map[string]any{"status": "completed", "input": map[string]any{"background": false}, "metadata": map[string]any{"sessionID": "child-ok"}}}}
+		cb, _ := json.Marshal(child)
+		_, _ = os.Stdout.Write(append(cb, '\n'))
+	}
+	if mode == "missing" {
+		os.Exit(0)
+	}
+	if mode == "prose" {
+		ev["part"].(map[string]any)["text"] = "done"
+	}
+	if mode == "bad" {
+		ev["part"].(map[string]any)["text"] = "{"
+	}
+	if mode == "error" {
+		ev["type"] = "error"
+	}
+	if mode == "background" || mode == "incomplete" {
+		status := "completed"
+		background := false
+		if mode == "background" {
+			background = true
+		}
+		meta := map[string]any{"sessionID": "child-test"}
+		if mode == "incomplete" {
+			meta["status"] = "running"
+		}
+		child := map[string]any{"type": "tool_use", "part": map[string]any{"type": "tool", "tool": "task", "state": map[string]any{"status": status, "input": map[string]any{"background": background}, "metadata": meta}}}
+		cb, _ := json.Marshal(child)
+		_, _ = os.Stdout.Write(append(cb, '\n'))
+	}
+	if mode == "file" || mode == "conflict" {
+		result := strings.Split(strings.Split(p, "result_file=")[1], ";")[0]
+		if mode == "conflict" {
+			d["outcome"] = "waiting"
+		}
+		fb, _ := json.Marshal(d)
+		_ = os.WriteFile(result, fb, 0600)
+	}
+	if mode == "overflow" {
+		_, _ = os.Stdout.Write(make([]byte, 9<<20))
+		os.Exit(0)
+	}
+	if mode == "nonzero" {
+		line, _ := json.Marshal(ev)
+		_, _ = os.Stdout.Write(append(line, '\n'))
+		os.Exit(7)
+	}
+	if mode == "malformed-event" {
+		_, _ = os.Stdout.Write([]byte("{broken\n"))
+		os.Exit(0)
+	}
+	line, _ := json.Marshal(ev)
+	_, _ = os.Stdout.Write(append(line, '\n'))
+	if mode == "final-conflict" {
+		d["outcome"] = "waiting"
+		b, _ = json.Marshal(d)
+		ev2 := map[string]any{"type": "text", "part": map[string]any{"type": "text", "text": string(b)}}
+		line, _ = json.Marshal(ev2)
+		_, _ = os.Stdout.Write(append(line, '\n'))
+	}
+	if mode == "leader-exit" {
+		child := exec.Command("sh", "-c", "sleep 30")
+		_ = child.Start()
+	}
+	if mode == "foreground" {
+		os.Exit(0)
+	}
+	os.Exit(0)
+}
+
+func runtimeFixture(t *testing.T, mode string) (config.Config, string) {
+	t.Helper()
+	root := t.TempDir()
+	project := filepath.Join(root, "project")
+	profile := filepath.Join(root, "profile")
+	state := filepath.Join(root, "state")
+	_ = os.MkdirAll(project, 0700)
+	_ = os.MkdirAll(filepath.Join(profile, "opencode"), 0700)
+	_ = os.WriteFile(filepath.Join(profile, "opencode", "guardrails.txt"), []byte("fixture"), 0600)
+	comp := filepath.Join(profile, "companion")
+	repo := filepath.Join(comp, "home", "main")
+	_ = os.MkdirAll(repo, 0700)
+	for _, p := range orgDocs {
+		_ = os.MkdirAll(filepath.Dir(filepath.Join(repo, p)), 0700)
+		_ = os.WriteFile(filepath.Join(repo, p), []byte("policy"), 0600)
+	}
+	for _, args := range [][]string{{"init", "-q", repo}, {"-C", repo, "config", "user.email", "t@invalid"}, {"-C", repo, "config", "user.name", "test"}, {"-C", repo, "add", "."}, {"-C", repo, "commit", "-qm", "fixture"}, {"-C", repo, "remote", "add", "origin", orgRemote}} {
+		if b, e := exec.Command("git", args...).CombinedOutput(); e != nil {
+			t.Fatalf("git setup: %s: %v", b, e)
+		}
+	}
+	_ = os.MkdirAll(filepath.Join(comp, "bin"), 0700)
+	_ = os.WriteFile(filepath.Join(comp, "config.yaml"), []byte("fixture"), 0600)
+	_ = os.WriteFile(filepath.Join(comp, "bin", "companion"), []byte("#!/bin/sh\ncase \"$*\" in *\"config get remote\") echo '"+orgRemote+"';; esac\n"), 0700)
+	helper, e := os.Executable()
+	if e != nil {
+		t.Fatal(e)
+	}
+	op := filepath.Join(root, "opencode")
+	script := "#!/bin/sh\nexport RUNNER_HELPER=1 RUNNER_MODE='" + mode + "'\nexec \"" + helper + "\" -test.run=TestHelperProcess -- \"$@\"\n"
+	_ = os.WriteFile(op, []byte(script), 0700)
+	c := config.Config{Version: 1, Enabled: true, AutoApprove: true, AuthorizedAccountIDs: []string{"human"}, ProjectDir: project, ProfileDir: profile, StateDir: state, MaxRuntimeSeconds: 2, OpenCodeBin: op, JiraProject: "SOW", TaskTypeID: "10003", JiraBaseURL: "https://jira.invalid", AllowedPaths: []string{"apps/api-v2"}}
+	return c, root
+}
+
+func TestRunFakeHelperResultModes(t *testing.T) {
+	for _, mode := range []string{"idle", "file", "waiting", "foreground", "prose", "bad", "conflict", "error", "overflow", "leader-exit", "background", "incomplete", "missing", "malformed-event", "final-conflict", "nonzero"} {
+		t.Run(mode, func(t *testing.T) {
+			c, _ := runtimeFixture(t, mode)
+			e := Run(context.Background(), c, io.Discard)
+			switch mode {
+			case "idle", "file", "waiting":
+				if e != nil {
+					t.Fatal(e)
+				}
+				cp, ce := Status(c)
+				if ce != nil {
+					t.Fatal(ce)
+				}
+				want := mode
+				if mode == "file" {
+					want = "idle"
+				}
+				if cp["state"] != want {
+					t.Fatalf("%s result state=%v want %s", mode, cp["state"], want)
+				}
+			case "foreground":
+				if e != nil {
+					t.Fatal(e)
+				}
+				cp, ce := Status(c)
+				if ce != nil {
+					t.Fatal(ce)
+				}
+				children, ok := cp["child_sessions"].([]any)
+				if !ok || len(children) != 1 || children[0] != "child-ok" {
+					t.Fatalf("child result missing: %v", cp)
+				}
+			case "overflow":
+				if e == nil || !strings.Contains(e.Error(), "log bound") {
+					t.Fatalf("expected log bound, got %v", e)
+				}
+			case "leader-exit":
+				if e == nil {
+					t.Fatal("surviving worker accepted")
+				}
+				cp, ce := Status(c)
+				if ce != nil {
+					t.Fatal(ce)
+				}
+				id, ok := identityFrom(cp)
+				if !ok || groupAlive(id) {
+					t.Fatalf("surviving child group was not cleaned: %v", cp)
+				}
+			default:
+				if e == nil {
+					t.Fatal("expected fail-closed result error")
+				}
+			}
+		})
+	}
+}
+
+func TestInlineConfigAndCompanionPreflightFailures(t *testing.T) {
+	src := companionSource{Executable: "/x/companion", Home: "/h", Config: "/c"}
+	t.Setenv("OPENCODE_CONFIG_CONTENT", `{"model":"keep","mcp":{"servers":{"other":{"type":"remote"}}}}`)
+	merged, e := mergedEnv(src)
+	if e != nil {
+		t.Fatal(e)
+	}
+	var mergedRaw string
+	for _, v := range merged {
+		if strings.HasPrefix(v, "OPENCODE_CONFIG_CONTENT=") {
+			mergedRaw = strings.TrimPrefix(v, "OPENCODE_CONFIG_CONTENT=")
+		}
+	}
+	var mergedObj map[string]any
+	if json.Unmarshal([]byte(mergedRaw), &mergedObj) != nil || mergedObj["model"] != "keep" {
+		t.Fatalf("inline config was not preserved: %s", mergedRaw)
+	}
+	servers := mergedObj["mcp"].(map[string]any)["servers"].(map[string]any)
+	if servers["other"] == nil || servers["companion"].(map[string]any)["disabled"] != false {
+		t.Fatalf("Companion merge mismatch: %v", servers)
+	}
+	for _, raw := range []string{"null", "[]", "{\"mcp\":null}", "{\"mcp\":{\"servers\":[]}}"} {
+		t.Run(raw, func(t *testing.T) {
+			t.Setenv("OPENCODE_CONFIG_CONTENT", raw)
+			if _, e := mergedEnv(src); e == nil {
+				t.Fatal("conflicting inline config accepted")
+			}
+		})
+	}
+	for _, failure := range []string{"remote", "dirty", "missing"} {
+		t.Run(failure, func(t *testing.T) {
+			c, _ := runtimeFixture(t, "idle")
+			repo := filepath.Join(c.ProfileDir, "companion", "home", "main")
+			switch failure {
+			case "remote":
+				_ = exec.Command("git", "-C", repo, "remote", "set-url", "origin", "https://wrong.invalid/repo").Run()
+			case "dirty":
+				_ = os.WriteFile(filepath.Join(repo, orgDocs[0]), []byte("changed"), 0600)
+			case "missing":
+				_ = os.Remove(filepath.Join(repo, orgDocs[0]))
+			}
+			if e := Run(context.Background(), c, io.Discard); e == nil {
+				t.Fatal("preflight failure accepted")
+			}
+			if _, e := os.Stat(filepath.Join(c.StateDir, "checkpoint.json")); !os.IsNotExist(e) {
+				t.Fatal("checkpoint written before Companion preflight")
+			}
+		})
+	}
+}
+
+func TestUnknownIssueRequiresRunTargetAndRecoveryTracksUncertainty(t *testing.T) {
+	d := t.TempDir()
+	cp := map[string]any{"state": "recovery_required", "run_id": "invocation_1", "launch_stage": "spawn_pending"}
+	if e := saveCheckpoint(d, cp); e != nil {
+		t.Fatal(e)
+	}
+	c := config.Config{StateDir: d}
+	if e := Cancel(c, "SOW-1"); e == nil {
+		t.Fatal("unknown issue cancellation accepted")
+	}
+	if e := Cancel(c, "run:invocation_1"); e != nil {
+		t.Fatal(e)
+	}
+	if e := Recover(c, "SOW-1", "checked"); e == nil {
+		t.Fatal("unknown issue recovery accepted")
+	}
+	if e := Recover(c, "run:invocation_1", "checked process/worktree/remotes"); e != nil {
+		t.Fatal(e)
+	}
+	got, e := Status(c)
+	if e != nil || got["uncertain_launch"] != true {
+		t.Fatalf("uncertainty not retained: %v %v", got, e)
+	}
+}
+
+func TestStaleIssueAndRunTraversalRejected(t *testing.T) {
+	d := t.TempDir()
+	c := config.Config{StateDir: d}
+	if e := os.WriteFile(filepath.Join(d, "task-context.json"), []byte(`{"task_key":"SOW-1"}`), 0600); e != nil {
+		t.Fatal(e)
+	}
+	cp := map[string]any{"state": "running", "run_id": "run-1", "result_file": "x", "pid": 0}
+	if e := saveCheckpoint(d, cp); e != nil {
+		t.Fatal(e)
+	}
+	if e := Cancel(c, "SOW-1"); e == nil {
+		t.Fatal("stale context authorized cancellation")
+	}
+	if e := Cancel(c, "run:../../checkpoint.json"); e == nil {
+		t.Fatal("traversal run target accepted")
+	}
+	cp["state"] = "recovery_required"
+	cp["result"] = map[string]any{"task": "SOW-2"}
+	if e := saveCheckpoint(d, cp); e != nil {
+		t.Fatal(e)
+	}
+	if e := Recover(c, "SOW-1", "reviewed"); e == nil {
+		t.Fatal("mismatched issue recovered")
+	}
+	if e := Recover(c, "run:../../checkpoint.json", "reviewed"); e == nil {
+		t.Fatal("traversal recovery target accepted")
+	}
+}
+
+func TestRunTimeoutAndCancellationHelper(t *testing.T) {
+	for _, mode := range []string{"sleep", "ignore"} {
+		for _, cancel := range []bool{false, true} {
+			t.Run(mode+"-"+strconv.FormatBool(cancel), func(t *testing.T) {
+				c, _ := runtimeFixture(t, mode)
+				c.MaxRuntimeSeconds = 1
+				done := make(chan error, 1)
+				go func() { done <- Run(context.Background(), c, io.Discard) }()
+				if cancel {
+					deadline := time.Now().Add(5 * time.Second)
+					var cp map[string]any
+					for time.Now().Before(deadline) {
+						cp, _ = Status(c)
+						if cp["state"] == "running" {
+							break
+						}
+						time.Sleep(20 * time.Millisecond)
+					}
+					rid, _ := cp["run_id"].(string)
+					if rid == "" {
+						t.Fatal("run did not persist id")
+					}
+					if e := Cancel(c, "run:"+rid); e != nil {
+						t.Fatal(e)
+					}
+				}
+				select {
+				case e := <-done:
+					if e == nil {
+						t.Fatal("expected interruption")
+					}
+					cp, ce := Status(c)
+					if ce != nil {
+						t.Fatal(ce)
+					}
+					if cp["state"] != "recovery_required" {
+						t.Fatalf("interrupted state=%v", cp["state"])
+					}
+				case <-time.After(8 * time.Second):
+					t.Fatal("run exceeded cleanup bound")
+				}
+			})
+		}
+	}
+}
+
+func TestSpawnIdentityFailureReapsAndRecordsPid(t *testing.T) {
+	c, _ := runtimeFixture(t, "sleep")
+	original := processInspector
+	processInspector = func(int) (identity, error) { return identity{}, errors.New("injected identity uncertainty") }
+	defer func() { processInspector = original }()
+	if e := Run(context.Background(), c, io.Discard); e == nil {
+		t.Fatal("identity failure accepted")
+	}
+	cp, e := Status(c)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if cp["state"] != "recovery_required" || cp["uncertain_launch"] != true {
+		t.Fatalf("missing uncertainty checkpoint: %v", cp)
+	}
+	pid, ok := numberInt(cp["pid"])
+	if !ok {
+		t.Fatalf("PID was not persisted: %v", cp)
+	}
+	if pidAlive(pid) {
+		t.Fatalf("spawned helper %d was not reaped", pid)
+	}
+}
+
+func TestUnknownProcessGroupScanNeverAuthorizesSignal(t *testing.T) {
+	scan, signal := processGroupScan, signalProcessGroup
+	defer func() { processGroupScan = scan; signalProcessGroup = signal }()
+	called := false
+	processGroupScan = func(identity) (bool, error) { return false, errors.New("injected enumeration failure") }
+	signalProcessGroup = func(int, syscall.Signal) error { called = true; return nil }
+	id := identity{PID: 54321, Group: 54321, Session: 54321, Start: "start", Boot: "boot"}
+	if e := terminateGroup(id); e == nil {
+		t.Fatal("unknown group scan was treated as safe")
+	}
+	if called {
+		t.Fatal("signal sent without verified group ownership")
+	}
+}
+
+func TestOldBootIsQuiescentWithoutSignalingCurrentPID(t *testing.T) {
+	current, e := inspect(os.Getpid())
+	if e != nil {
+		t.Fatal(e)
+	}
+	old := current
+	old.Boot += "-previous-boot"
+	alive, e := scanGroup(old)
+	if e != nil || alive {
+		t.Fatalf("old boot should be verified quiescent: alive=%v err=%v", alive, e)
+	}
+	scan, signal := processGroupScan, signalProcessGroup
+	defer func() { processGroupScan = scan; signalProcessGroup = signal }()
+	signaled := false
+	processGroupScan = scanGroup
+	signalProcessGroup = func(int, syscall.Signal) error { signaled = true; return nil }
+	if e = terminateGroup(old); e != nil {
+		t.Fatal(e)
+	}
+	if signaled {
+		t.Fatal("signaled a group from a previous boot")
+	}
+	d := t.TempDir()
+	cp := map[string]any{"state": "recovery_required", "run_id": "old-run", "pid": current.PID, "identity": map[string]any{"pid": current.PID, "group": current.Group, "session": current.Session, "start": current.Start, "boot": old.Boot}}
+	if e = saveCheckpoint(d, cp); e != nil {
+		t.Fatal(e)
+	}
+	if e = Recover(config.Config{StateDir: d}, "run:old-run", "reconciled after reboot"); e != nil {
+		t.Fatalf("recovery after reboot refused: %v", e)
+	}
+	if !pidAlive(os.Getpid()) {
+		t.Fatal("current process was signaled")
+	}
+}
+
+func TestCheckpointLegacyAndCorruption(t *testing.T) {
+	d := t.TempDir()
+	v := map[string]any{"state": "waiting", "run_id": "legacy-x"}
+	if e := write(filepath.Join(d, "checkpoint.json"), v); e != nil {
+		t.Fatal(e)
+	}
+	got, e := checkpoint(d)
+	if e != nil || got["state"] != "waiting" {
+		t.Fatalf("checkpoint fallback: %v %v", got, e)
+	}
+	if _, e = os.Stat(filepath.Join(d, "factory.sqlite3")); e != nil {
+		t.Fatal(e)
+	}
+	if e = os.WriteFile(filepath.Join(d, "checkpoint.json"), []byte("{"), 0600); e != nil {
+		t.Fatal(e)
+	}
+	if _, e = read(filepath.Join(d, "checkpoint.json")); e == nil {
+		t.Fatal("malformed checkpoint accepted")
+	}
+	d2 := t.TempDir()
+	_ = os.WriteFile(filepath.Join(d2, "checkpoint.json"), []byte("{"), 0600)
+	if _, e = checkpoint(d2); e == nil {
+		t.Fatal("corrupt legacy checkpoint silently treated as idle")
+	}
+}
+func TestLegacyRunsGuard(t *testing.T) {
+	d := t.TempDir()
+	db, e := sqlOpen(filepath.Join(d, "runs.sqlite3"))
+	if e != nil {
+		t.Fatal(e)
+	}
+	_, e = db.Exec(`CREATE TABLE runs(run_id TEXT PRIMARY KEY,state TEXT,payload TEXT,started REAL,updated REAL)`)
+	if e != nil {
+		t.Fatal(e)
+	}
+	payload, _ := json.Marshal(map[string]any{"phase": "RUNNING"})
+	_, e = db.Exec(`INSERT INTO runs VALUES('r','running',?,1,1)`, string(payload))
+	db.Close()
+	if e != nil {
+		t.Fatal(e)
+	}
+	pending, e := legacyPending(d)
+	if e != nil || !pending {
+		t.Fatalf("unfinished legacy run not detected: %v %v", pending, e)
+	}
+}
+func TestParseEventsRequiresLastFinalAndChecksChildren(t *testing.T) {
+	d := t.TempDir()
+	p := filepath.Join(d, "run.log")
+	valid := map[string]any{"version": float64(1), "run_id": "abc", "outcome": "idle", "task": nil, "checkpoint": "ok"}
+	b, _ := json.Marshal(valid)
+	ev := map[string]any{"type": "text", "part": map[string]any{"type": "text", "text": string(b)}}
+	line, _ := json.Marshal(ev)
+	if e := os.WriteFile(p, append(append(line, '\n'), []byte(`{"type":"text","part":{"type":"text","text":"prose"}}`)...), 0600); e != nil {
+		t.Fatal(e)
+	}
+	if _, e := parseEvents(p, "abc"); e == nil {
+		t.Fatal("accepted prose after valid result")
+	}
+	child := map[string]any{"type": "tool_use", "part": map[string]any{"type": "tool", "tool": "task", "state": map[string]any{"status": "completed", "input": map[string]any{"background": true}}}}
+	line, _ = json.Marshal(child)
+	if e := os.WriteFile(p, append(append(line, '\n'), append(mustJSON(ev), '\n')...), 0600); e != nil {
+		t.Fatal(e)
+	}
+	if _, e := parseEvents(p, "abc"); e == nil {
+		t.Fatal("accepted background child")
+	}
+}
+
+func TestLegacyDispatcherLockAndRecoveryLiveProcess(t *testing.T) {
+	d := t.TempDir()
+	p := filepath.Join(d, "dispatcher.lock")
+	f, e := lockFile(p)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if _, e = lockFile(p); e == nil {
+		t.Fatal("second dispatcher acquired lock")
+	}
+	unlockFile(f)
+	// A helper process gives recovery a live PID which must never be signalled.
+	cmd := exec.Command("sleep", "5")
+	if e = cmd.Start(); e != nil {
+		t.Fatal(e)
+	}
+	defer func() { _ = cmd.Process.Kill(); _ = cmd.Wait() }()
+	id, e := inspect(cmd.Process.Pid)
+	if e != nil {
+		t.Fatal(e)
+	}
+	cp := map[string]any{"state": "recovery_required", "run_id": "r", "pid": id.PID, "identity": map[string]any{"pid": id.PID, "group": id.Group, "session": id.Session, "start": id.Start, "boot": id.Boot}}
+	if e = saveCheckpoint(d, cp); e != nil {
+		t.Fatal(e)
+	}
+	if e = Recover(config.Config{StateDir: d}, "run:r", "human checked"); e == nil || !strings.Contains(e.Error(), "active or uncertain") {
+		t.Fatalf("expected live-process recovery refusal, got %v", e)
+	}
+}
