@@ -57,6 +57,12 @@ done
 target="$HOME/.local/bin/sower-factory"
 sh "$root/setup.sh" >/dev/null
 [ -x "$target" ] && [ ! -e "$MARKER" ]
+# Installer works when read from stdin and gives actionable, shell-quoted PATH guidance.
+custom="$tmp/path with 'quote"
+guidance=$(INSTALL_DIR="$custom" sh <"$root/setup.sh")
+printf '%s\n' "$guidance" | grep -F "export PATH='$tmp/path with '\\''quote':\"\$PATH\""
+guidance=$(INSTALL_DIR="$custom" PATH="$custom:/usr/bin:/bin" sh <"$root/setup.sh")
+if printf '%s\n' "$guidance" | grep -q 'export PATH='; then echo 'unexpected PATH guidance for existing destination' >&2; exit 1; fi
 printf old-bytes >"$target"
 EXPECT_PIN=1 sh "$root/setup.sh" --version build-0123456789012345678901234567890123456789 >/dev/null
 [ -x "$target" ] && grep -q '/releases/download/build-0123456789012345678901234567890123456789/' "$CURL_LOG"

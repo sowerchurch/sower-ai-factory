@@ -43,7 +43,17 @@ Jira REST client and does not hold a second Atlassian login.
 Prebuilt binaries require no Go toolchain or root access. The installer needs
 `curl`, `tar`, and `sha256sum` on Linux or `shasum` on macOS.
 
-Download and install the latest release as your normal user:
+Install the latest release with one command as your normal user (no `sudo`):
+
+```sh
+curl -fsSL --proto '=https' --proto-redir '=https' \
+  https://github.com/sowerchurch/sower-ai-factory/releases/latest/download/setup.sh | sh
+```
+
+This executes the downloaded script. For inspection first and explicit download
+failure handling, use the download-then-run alternative below. A plain POSIX
+pipeline reports the last command's status, so do not treat its exit code alone
+as proof of a successful download; verify the installed version afterward.
 
 ```sh
 curl --fail --show-error --location --proto '=https' --proto-redir '=https' \
@@ -65,6 +75,10 @@ export PATH="$HOME/.local/bin:$PATH"
 sower-factory --version
 ```
 
+The export affects the current terminal. Add it to your shell's startup file
+(for example `~/.bashrc` or `~/.zshrc`) if you want it in new terminals. For a
+custom destination, use the export command printed by the installer.
+
 Re-run the download-and-install command to upgrade. To use a custom binary
 directory or install a retained build from [Releases](https://github.com/sowerchurch/sower-ai-factory/releases):
 
@@ -84,6 +98,19 @@ Every successful push to `main` publishes a `build-<full40hexsha>` release and
 marks it latest after native tests and bundle verification pass. A merge alone
 does not mean the release is available; check [Actions](https://github.com/sowerchurch/sower-ai-factory/actions)
 and [Releases](https://github.com/sowerchurch/sower-ai-factory/releases).
+
+Each release includes `setup.sh`, `SHA256SUMS`, and these binary-only bundles:
+
+| Platform | Archive |
+| --- | --- |
+| Linux x86-64 | `sower-factory_linux_amd64.tar.gz` |
+| Linux ARM64 | `sower-factory_linux_arm64.tar.gz` |
+| macOS Intel | `sower-factory_darwin_amd64.tar.gz` |
+| macOS Apple Silicon | `sower-factory_darwin_arm64.tar.gz` |
+
+The installer selects the matching bundle automatically; clients do not need
+to clone this repository or run `make install`. That Make target is for source
+development, not downloading a release.
 
 ## Set up a profile
 
