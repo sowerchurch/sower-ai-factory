@@ -20,18 +20,19 @@ type Options struct{ Version, Commit string }
 type Command string
 
 const (
-	CommandInstall Command = "install"
-	CommandCheck   Command = "check"
-	CommandDoctor  Command = "doctor"
-	CommandRunOnce Command = "run-once"
-	CommandStart   Command = "start"
-	CommandStatus  Command = "status"
-	CommandWatch   Command = "watch"
-	CommandLogs    Command = "logs"
-	CommandCancel  Command = "cancel"
-	CommandRecover Command = "recover"
-	CommandVersion Command = "version"
-	CommandHelp    Command = "help"
+	CommandInstall    Command = "install"
+	CommandCheck      Command = "check"
+	CommandDoctor     Command = "doctor"
+	CommandRunOnce    Command = "run-once"
+	CommandStart      Command = "start"
+	CommandStatus     Command = "status"
+	CommandBackground Command = "background"
+	CommandWatch      Command = "watch"
+	CommandLogs       Command = "logs"
+	CommandCancel     Command = "cancel"
+	CommandRecover    Command = "recover"
+	CommandVersion    Command = "version"
+	CommandHelp       Command = "help"
 )
 
 type command struct {
@@ -51,6 +52,7 @@ type invocation struct {
 	profile, configPath, account, project, issue, reason string
 	enable, json, follow, stderr                         bool
 	cfg                                                  config.Config
+	backgroundAction                                     string
 }
 
 func Execute(args []string, out, errOut io.Writer, options ...Options) error {
@@ -127,7 +129,7 @@ func executeCommands(args []string, out, errOut io.Writer, build Options, comman
 			}
 		}
 		if !c.runtime && i.configPath != "" {
-			return errors.New("--config is not valid for install/check/start; use --profile")
+			return fmt.Errorf("--config is not valid for %s; use --profile", c.name)
 		}
 	}
 	if c.runtime {
