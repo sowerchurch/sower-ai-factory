@@ -12,6 +12,7 @@
   "opencode_bin": "opencode",
   "auto_approve": false,
   "allow_push": false,
+  "operator_authorizations": [],
   "github_repo": "sowerchurch/sower-monorepo",
   "statuses": {"ready": "Tarefas pendentes", "in_progress": "Em andamento", "blocked": "Bloqueado", "review": "Em análise", "done": ["Concluído"], "canceled": ["Cancelado"]}
 }

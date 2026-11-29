@@ -16,7 +16,7 @@ class ServiceError(Exception):
 
 SERVICE = "sower-ai-factory.service"
 TIMER = "sower-ai-factory.timer"
-LEGACY_TIMER = "[Unit]\nDescription=Sower AI Factory periodic run\n\n[Timer]\nOnBootSec=60\nOnUnitInactiveSec=60\nPersistent=false\nUnit=sower-ai-factory.service\n\n[Install]\nWantedBy=timers.target\n"
+LEGACY_TIMER = "[Unit]\nDescription=Sower AI Factory periodic run\n\n[Timer]\nOnBootSec=300\nOnUnitInactiveSec=300\nPersistent=false\nUnit=sower-ai-factory.service\n\n[Install]\nWantedBy=timers.target\n"
 def render_unit(profile, python=None, home=None):
     profile = Path(profile).expanduser().absolute()
     home = Path(home or Path.home()).expanduser().absolute()
@@ -43,7 +43,7 @@ def render_unit(profile, python=None, home=None):
 
 
 def render_timer():
-    return "[Unit]\nDescription=Sower AI Factory periodic run\n\n[Timer]\nOnBootSec=300\nOnUnitInactiveSec=300\nPersistent=false\nUnit=sower-ai-factory.service\n\n[Install]\nWantedBy=timers.target\n"
+    return "[Unit]\nDescription=Sower AI Factory periodic run\n\n[Timer]\nOnBootSec=60\nOnUnitInactiveSec=60\nPersistent=false\nUnit=sower-ai-factory.service\n\n[Install]\nWantedBy=timers.target\n"
 
 
 def legacy_render_unit(profile, python=None, home=None):
