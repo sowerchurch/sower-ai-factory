@@ -421,7 +421,7 @@ func TestQuietHeartbeat(t *testing.T) {
 	for {
 		select {
 		case line := <-progress:
-			if strings.Contains(line, "still running") {
+			if strings.Contains(line, "supervisor alive") {
 				cancel()
 				if err := <-done; err == nil {
 					t.Fatal("cancelled run unexpectedly succeeded")
@@ -448,12 +448,23 @@ func (failingProgressWriter) Write([]byte) (int, error) { return 0, errors.New("
 
 func TestImmediateExitDrainsSessionEvent(t *testing.T) {
 	c, _ := runtimeFixture(t, "immediate")
-	if err := Run(context.Background(), c, io.Discard); err != nil {
+	var stdout, progress bytes.Buffer
+	if err := Run(context.Background(), c, &stdout, &progress); err != nil {
 		t.Fatal(err)
 	}
 	cp, err := Status(c)
 	if err != nil || cp["root_session"] != "root-stream" {
 		t.Fatalf("root session missing after immediate exit: %v %v", cp, err)
+	}
+	if cp["last_tool"] != "read" || cp["last_tool_status"] != "unknown" {
+		t.Fatalf("terminal tool observation missing: %v", cp)
+	}
+	if !strings.Contains(progress.String(), "session=root-stream") || !strings.Contains(progress.String(), "at=") || !strings.Contains(progress.String(), "model not reported") {
+		t.Fatalf("immediate activity/startup progress missing: %q", progress.String())
+	}
+	var result map[string]any
+	if json.Unmarshal(bytes.TrimSpace(stdout.Bytes()), &result) != nil || result["outcome"] != "idle" {
+		t.Fatalf("stdout result contract changed: %q", stdout.String())
 	}
 }
 
@@ -582,6 +593,10 @@ func TestObserverIgnoresMalformedUnknownAndPartialRecords(t *testing.T) {
 
 func TestObserverBindsRootBeforeFirstChildAndIgnoresUnrelatedSession(t *testing.T) {
 	cp := map[string]any{}
+	started, _ := json.Marshal(map[string]any{"type": "step_start", "sessionID": "root-A", "part": map[string]any{"type": "step-start"}})
+	if !observeEvents(cp, [][]byte{started}) {
+		t.Fatal("step start did not bind root")
+	}
 	delegation := map[string]any{"type": "tool_use", "sessionID": "root-A", "part": map[string]any{"type": "tool", "tool": "task", "state": map[string]any{"metadata": map[string]any{"sessionID": "child-A"}}}}
 	b, _ := json.Marshal(delegation)
 	if !observeEvents(cp, [][]byte{b}) {
@@ -599,6 +614,114 @@ func TestObserverBindsRootBeforeFirstChildAndIgnoresUnrelatedSession(t *testing.
 	}
 	if cp["last_activity"] != oldActivity || cp["last_event_type"] != oldType || cp["root_session"] != "root-A" {
 		t.Fatalf("unrelated event changed snapshot: %v", cp)
+	}
+}
+
+func TestObserverBindsFirstSafeEventAndRejectsUnboundEvents(t *testing.T) {
+	for _, event := range []map[string]any{
+		{"type": "step_start", "part": map[string]any{"type": "step-start"}},
+		{"type": "step_start", "sessionID": "https://host", "part": map[string]any{"type": "step-start"}},
+		{"type": "retry", "sessionID": "bad/id", "attempt": 1},
+	} {
+		cp := map[string]any{}
+		b, _ := json.Marshal(event)
+		if observeEvents(cp, [][]byte{b}) || len(cp) != 0 {
+			t.Fatalf("unsafe/unbound event mutated checkpoint: %#v", cp)
+		}
+	}
+	for _, typ := range []string{"retry", "error"} {
+		cp := map[string]any{}
+		b, _ := json.Marshal(map[string]any{"type": typ, "sessionID": "root-first", "message": "SECRET"})
+		if !observeEvents(cp, [][]byte{b}) || cp["root_session"] != "root-first" {
+			t.Fatalf("%s did not bind first safe event: %v", typ, cp)
+		}
+	}
+	cp := map[string]any{}
+	tool, _ := json.Marshal(map[string]any{"type": "tool_use", "sessionID": "legacy-root", "part": map[string]any{"type": "tool", "tool": "read"}})
+	if !observeEvents(cp, [][]byte{tool}) || cp["root_session"] != "legacy-root" {
+		t.Fatalf("legacy tool-first event did not bind: %v", cp)
+	}
+}
+
+func TestObserverProjectsOnlySafeCLIActivity(t *testing.T) {
+	cp := map[string]any{"requested_agent": "orchestrator", "observed_model": "not_reported"}
+	start := map[string]any{"type": "step_start", "sessionID": "root", "agent": "secret\nagent", "part": map[string]any{"type": "step-start"}}
+	tool := map[string]any{"type": "tool_use", "sessionID": "root", "part": map[string]any{"type": "tool", "tool": "jira_search", "state": map[string]any{"status": "completed", "input": map[string]any{"token": "SECRET"}, "output": "private"}}}
+	text := map[string]any{"type": "text", "sessionID": "root", "part": map[string]any{"type": "text", "text": "private prompt"}}
+	var lines [][]byte
+	for _, event := range []map[string]any{start, tool, text} {
+		b, _ := json.Marshal(event)
+		lines = append(lines, b)
+	}
+	if !observeEvents(cp, lines) {
+		t.Fatal("events not observed")
+	}
+	if cp["root_session"] != "root" || cp["observed_agent"] != "unknown" || cp["observed_model"] != "not_reported" {
+		t.Fatalf("bad binding/projection: %v", cp)
+	}
+	if cp["last_tool"] != "jira_search" || cp["last_tool_status"] != "completed" {
+		t.Fatalf("tool state not accurately projected: %v", cp)
+	}
+	b, _ := json.Marshal(cp)
+	for _, secret := range []string{"SECRET", "private", "secret"} {
+		if strings.Contains(string(b), secret) {
+			t.Fatalf("unsafe field leaked: %s", b)
+		}
+	}
+}
+
+func TestObserverSafeRetryErrorWaitAndRejectsHostileIdentifiers(t *testing.T) {
+	cp := map[string]any{}
+	events := []map[string]any{
+		{"type": "step_finish", "sessionID": "https://evil", "part": map[string]any{"type": "wrong"}},
+		{"type": "step_start", "sessionID": "root_ok", "part": map[string]any{"type": "step-start"}},
+		{"type": "retry", "sessionID": "root_ok", "attempt": 2, "error": "SECRET", "nextRetryAt": "secret"},
+		{"type": "error", "sessionID": "root_ok", "message": "SECRET BODY"},
+		{"type": "background_wait", "sessionID": "root_ok", "jobs": []any{map[string]any{"title": "SECRET"}}},
+		{"type": "tool_use", "sessionID": "root_ok", "part": map[string]any{"type": "tool", "tool": "https://host/path", "state": map[string]any{"status": "completed"}}},
+	}
+	var lines [][]byte
+	for _, ev := range events {
+		b, _ := json.Marshal(ev)
+		lines = append(lines, b)
+	}
+	if !observeEvents(cp, lines) {
+		t.Fatal("safe CLI events not observed")
+	}
+	if cp["root_session"] != "root_ok" || cp["last_tool"] != nil {
+		t.Fatalf("hostile ID/tool accepted: %v", cp)
+	}
+	if cp["latest_activity"] != "background wait observed" {
+		t.Fatalf("unexpected activity: %v", cp["latest_activity"])
+	}
+	b, _ := json.Marshal(cp)
+	if strings.Contains(string(b), "SECRET") || strings.Contains(string(b), "https://") {
+		t.Fatalf("unsafe data leaked: %s", b)
+	}
+}
+
+func TestObserverDeduplicatesTextAndKeepsTerminalToolAcrossBatch(t *testing.T) {
+	cp := map[string]any{}
+	makeEvent := func(typ string, part map[string]any) []byte {
+		b, _ := json.Marshal(map[string]any{"type": typ, "sessionID": "root", "part": part})
+		return b
+	}
+	lines := [][]byte{makeEvent("step_start", map[string]any{"type": "step-start"}), makeEvent("tool_use", map[string]any{"type": "tool", "tool": "jira_search", "state": map[string]any{"status": "completed"}}), makeEvent("step_finish", map[string]any{"type": "step-finish"})}
+	observeEvents(cp, lines)
+	if cp["last_tool"] != "jira_search" || cp["last_tool_status"] != "completed" {
+		t.Fatalf("tool transition lost: %v", cp)
+	}
+	text := makeEvent("text", map[string]any{"type": "text", "text": "sensitive"})
+	cp["last_observation_at"] = int64(1)
+	observeEvents(cp, [][]byte{text})
+	before := cp["progress_observations"]
+	observeEvents(cp, [][]byte{text})
+	if before == cp["progress_observations"] || cp["last_observation_at"].(int64) <= 1 {
+		t.Fatal("repeated text did not refresh observation timestamp")
+	}
+	b, _ := json.Marshal(cp)
+	if strings.Contains(string(b), "sensitive") {
+		t.Fatalf("text payload leaked: %s", b)
 	}
 }
 
