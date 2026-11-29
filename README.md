@@ -204,7 +204,9 @@ sower-factory background disable
 
 `enable` activates the existing systemd user timer. It schedules `run-once` roughly 15 minutes after each invocation finishes; it does not approve Tasks or grant automatic-tool consent. Only one profile can own the background units per user. `disable` stops future scheduled invocations without terminating a run already in progress.
 
-The systemd user manager needs access to OpenCode and the same authenticated environment as your terminal; local readiness checks do not prove model or MCP authentication. To diagnose service startup errors, use `journalctl --user -u sower-ai-factory.service`. These commands do not configure execution after logout or copy credentials.
+`background enable` resolves `opencode_bin` using your current PATH and saves its absolute path in the runtime configuration. This keeps systemd from selecting a different OpenCode installation. An explicitly configured absolute path remains unchanged. To select another installation later, update `opencode_bin` and run `background enable` again.
+
+The systemd user manager still needs the required tool PATH and authenticated environment; local readiness checks do not prove model or MCP authentication. To diagnose service startup errors, use `journalctl --user -u sower-ai-factory.service`. These commands do not configure execution after logout or copy credentials.
 
 Installation still never activates a scheduler. On other platforms, choose your own scheduler and invoke `run-once` with the same profile and authenticated environment. Missed invocations are not automatically replayed by the CLI.
 
