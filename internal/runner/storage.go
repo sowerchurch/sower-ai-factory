@@ -1,14 +1,85 @@
 package runner
 
 import (
+	"bytes"
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"io"
+	"net/url"
 	"os"
 	"path/filepath"
 )
 
+// completeEventLines returns only newline-terminated records, so a partially
+// written JSON event is never treated as observed state.
+func completeEventLines(path string, offset int64) ([][]byte, int64) {
+	if err := safe(path); err != nil {
+		return nil, offset
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, offset
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil || offset < 0 || offset > st.Size() {
+		return nil, offset
+	}
+	if _, err = f.Seek(offset, 0); err != nil {
+		return nil, offset
+	}
+	b, err := io.ReadAll(io.LimitReader(f, 1<<20))
+	if err != nil {
+		return nil, offset
+	}
+	end := bytes.LastIndexByte(b, '\n')
+	if end < 0 {
+		return nil, offset
+	}
+	return bytesLines(b[:end]), offset + int64(end+1)
+}
+
 var errNoRows = sql.ErrNoRows
+
+// readCheckpoint is strictly observational: unlike checkpoint it never
+// migrates legacy state, creates tables/directories, or changes DB permissions.
+func readCheckpoint(dir string) (map[string]any, error) {
+	dbpath := filepath.Join(dir, "factory.sqlite3")
+	if _, err := os.Lstat(dbpath); err == nil {
+		if err = safe(dbpath); err != nil {
+			return nil, err
+		}
+		u := url.URL{Scheme: "file", Path: dbpath}
+		db, e := sql.Open("sqlite", u.String()+"?mode=ro")
+		if e != nil {
+			return nil, e
+		}
+		defer db.Close()
+		var count int
+		if e = db.QueryRow(`SELECT count(*) FROM sqlite_master WHERE type='table' AND name='runs'`).Scan(&count); e != nil {
+			return nil, e
+		}
+		if count > 0 {
+			var b string
+			e = db.QueryRow(`SELECT payload FROM runs ORDER BY updated DESC,rowid DESC LIMIT 1`).Scan(&b)
+			if e == nil {
+				var v map[string]any
+				e = json.Unmarshal([]byte(b), &v)
+				if e != nil || v == nil {
+					return nil, errors.New("invalid SQLite checkpoint payload")
+				}
+				return v, nil
+			}
+			if !errors.Is(e, sql.ErrNoRows) {
+				return nil, e
+			}
+		}
+	} else if !os.IsNotExist(err) {
+		return nil, err
+	}
+	return read(filepath.Join(dir, "checkpoint.json"))
+}
 
 func sqlOpen(path string) (*sql.DB, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {

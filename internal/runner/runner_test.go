@@ -1,9 +1,11 @@
 package runner
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"github.com/sowerchurch/sower-ai-factory/internal/config"
 	"io"
 	"os"
@@ -49,6 +51,13 @@ func TestHelperProcess(t *testing.T) {
 	b, _ := json.Marshal(d)
 	ev := map[string]any{"type": "text", "part": map[string]any{"type": "text", "text": string(b)}}
 	mode := os.Getenv("RUNNER_MODE")
+	if mode == "stream" || mode == "immediate" {
+		_, _ = fmt.Fprintln(os.Stderr, "diagnostic is deliberately not JSON")
+		_, _ = os.Stdout.Write([]byte(`{"type":"tool_use","sessionID":"root-stream","part":{"type":"tool","tool":"read"}}` + "\n"))
+		if mode == "stream" {
+			time.Sleep(1600 * time.Millisecond)
+		}
+	}
 	if mode == "waiting" {
 		d["outcome"] = "waiting"
 		b, _ = json.Marshal(d)
@@ -215,6 +224,221 @@ func TestRunFakeHelperResultModes(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestLiveRootSnapshotBeforeExitAndSeparatedStderr(t *testing.T) {
+	c, _ := runtimeFixture(t, "stream")
+	done := make(chan error, 1)
+	go func() { done <- Run(context.Background(), c, io.Discard) }()
+	deadline := time.Now().Add(time.Second)
+	found := false
+	for time.Now().Before(deadline) {
+		cp, err := Status(c)
+		if err == nil && cp["root_session"] == "root-stream" {
+			if cp["state"] != "running" {
+				t.Fatalf("unexpected live state: %v", cp["state"])
+			}
+			found = true
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !found {
+		t.Fatal("root session was not persisted while process was running")
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("run did not finish")
+	}
+	cp, err := Status(c)
+	if err != nil || cp["state"] != "idle" {
+		t.Fatalf("final result: %v %v", cp, err)
+	}
+	files, _ := filepath.Glob(filepath.Join(c.StateDir, "*.stderr.log"))
+	if len(files) != 1 {
+		t.Fatalf("stderr logs: %v", files)
+	}
+	b, _ := os.ReadFile(files[0])
+	if !strings.Contains(string(b), "not JSON") {
+		t.Fatalf("missing separated diagnostic: %q", b)
+	}
+}
+
+func TestImmediateExitDrainsSessionEvent(t *testing.T) {
+	c, _ := runtimeFixture(t, "immediate")
+	if err := Run(context.Background(), c, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	cp, err := Status(c)
+	if err != nil || cp["root_session"] != "root-stream" {
+		t.Fatalf("root session missing after immediate exit: %v %v", cp, err)
+	}
+}
+
+func TestStatusIsReadOnlyForLegacyCheckpointAndStaleState(t *testing.T) {
+	c, _ := runtimeFixture(t, "idle")
+	if err := os.MkdirAll(c.StateDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	legacy := `{"run_id":"legacy-read","state":"running","last_activity":1}`
+	p := filepath.Join(c.StateDir, "checkpoint.json")
+	if err := os.WriteFile(p, []byte(legacy), 0600); err != nil {
+		t.Fatal(err)
+	}
+	before, _ := os.Stat(p)
+	cp, err := Status(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	after, _ := os.Stat(p)
+	if cp["state"] != "running" || cp["activity_state"] != "unknown" {
+		t.Fatalf("stale state falsified: %v", cp)
+	}
+	if _, err := os.Stat(filepath.Join(c.StateDir, "factory.sqlite3")); !os.IsNotExist(err) {
+		t.Fatal("status created SQLite DB")
+	}
+	if before.ModTime() != after.ModTime() {
+		t.Fatal("status migrated/touched legacy checkpoint")
+	}
+}
+
+func TestPassiveWatchAndLogsNeverInvokeOpenCode(t *testing.T) {
+	c, _ := runtimeFixture(t, "idle")
+	if err := os.MkdirAll(c.StateDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	// Poison executable: a passive inspection command must not attempt launch.
+	c.OpenCodeBin = filepath.Join(c.StateDir, "poison-opencode")
+	if err := os.WriteFile(filepath.Join(c.StateDir, "checkpoint.json"), []byte(`{"run_id":"passive-id","state":"completed"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(c.StateDir, "passive-id.log"), []byte("event bytes\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	var watch bytes.Buffer
+	if err := Watch(ctx, c, &watch); err != nil {
+		t.Fatal(err)
+	}
+	var logs bytes.Buffer
+	if err := Logs(ctx, c, false, false, &logs); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(watch.String(), "passive-id") || logs.String() != "event bytes\n" {
+		t.Fatalf("unexpected inspection output %q %q", watch.String(), logs.String())
+	}
+	if _, err := os.Stat(filepath.Join(c.StateDir, "factory.sqlite3")); !os.IsNotExist(err) {
+		t.Fatal("inspection created SQLite DB")
+	}
+}
+
+func TestLogsFollowCancellationReturnsCleanly(t *testing.T) {
+	c, _ := runtimeFixture(t, "idle")
+	if err := os.MkdirAll(c.StateDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(c.StateDir, "checkpoint.json"), []byte(`{"run_id":"follow-id","state":"running"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	time.AfterFunc(25*time.Millisecond, cancel)
+	if err := Logs(ctx, c, true, false, io.Discard); err != nil {
+		t.Fatalf("follow cancellation should be clean: %v", err)
+	}
+}
+
+func TestSQLiteCheckpointAuthoritativeWhenLegacyProjectionFails(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, "checkpoint.json"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	cp := map[string]any{"run_id": "projection-fault", "state": "completed"}
+	if err := saveCheckpoint(dir, cp); err != nil {
+		t.Fatalf("projection failure should not contradict authoritative DB: %v", err)
+	}
+	got, err := readCheckpoint(dir)
+	if err != nil || got["state"] != "completed" {
+		t.Fatalf("SQLite state unavailable: %v %v", got, err)
+	}
+}
+
+func TestBoundedDiagnosticWriter(t *testing.T) {
+	f, err := os.CreateTemp(t.TempDir(), "diag")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	w := &boundedLogWriter{f: f, limit: 4}
+	if _, err = w.Write([]byte("12345")); err == nil {
+		t.Fatal("expected bound error")
+	}
+	st, _ := f.Stat()
+	if st.Size() != 4 {
+		t.Fatalf("diagnostic exceeded bound: %d", st.Size())
+	}
+}
+
+func TestObserverIgnoresMalformedUnknownAndPartialRecords(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "events.log")
+	if err := os.WriteFile(p, []byte("{broken\n{\"type\":\"future.event\",\"sessionID\":\"fake\"}\n{\"type\":\"session.created\",\"sessionID\":\"partial"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	lines, offset := completeEventLines(p, 0)
+	cp := map[string]any{}
+	if observeEvents(cp, lines) {
+		t.Fatal("malformed/unknown records counted as activity")
+	}
+	if cp["root_session"] != nil {
+		t.Fatalf("fabricated root: %v", cp)
+	}
+	st, _ := os.Stat(p)
+	if offset >= st.Size() {
+		t.Fatal("partial trailing record consumed")
+	}
+}
+
+func TestObserverBindsRootBeforeFirstChildAndIgnoresUnrelatedSession(t *testing.T) {
+	cp := map[string]any{}
+	delegation := map[string]any{"type": "tool_use", "sessionID": "root-A", "part": map[string]any{"type": "tool", "tool": "task", "state": map[string]any{"metadata": map[string]any{"sessionID": "child-A"}}}}
+	b, _ := json.Marshal(delegation)
+	if !observeEvents(cp, [][]byte{b}) {
+		t.Fatal("first delegation not observed")
+	}
+	corr := cp["child_session_correlations"].([]map[string]any)
+	if cp["root_session"] != "root-A" || len(corr) != 1 || corr[0]["root_session"] != "root-A" {
+		t.Fatalf("bad first child correlation: %v", cp)
+	}
+	oldActivity, oldType := cp["last_activity"], cp["last_event_type"]
+	unrelated := map[string]any{"type": "tool_use", "sessionID": "other-root", "part": map[string]any{"type": "tool", "tool": "read"}}
+	b, _ = json.Marshal(unrelated)
+	if observeEvents(cp, [][]byte{b}) {
+		t.Fatal("unrelated session was counted as activity")
+	}
+	if cp["last_activity"] != oldActivity || cp["last_event_type"] != oldType || cp["root_session"] != "root-A" {
+		t.Fatalf("unrelated event changed snapshot: %v", cp)
+	}
+}
+
+func TestFinalDrainConsumesMultipleBoundedBatches(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "events.log")
+	data := strings.Repeat("{\"type\":\"future.event\"}\n", 60000)
+	data += `{"type":"tool_use","sessionID":"late-root","part":{"type":"tool","tool":"task","state":{"metadata":{"sessionID":"late-child"}}}}` + "\n"
+	if err := os.WriteFile(p, []byte(data), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cp := map[string]any{}
+	offset, err := drainEvents(p, 0, cp)
+	if err != nil || offset <= 1<<20 || cp["root_session"] != "late-root" {
+		t.Fatalf("late event not drained: offset=%d cp=%v err=%v", offset, cp, err)
+	}
+	if children, ok := cp["child_sessions"].([]string); !ok || len(children) != 1 || children[0] != "late-child" {
+		t.Fatalf("late child not drained: %v", cp)
 	}
 }
 

@@ -2,7 +2,6 @@ name: Go
 on:
   push:
   pull_request:
-  workflow_dispatch:
 
 permissions:
   contents: read
@@ -11,9 +10,19 @@ jobs:
   test:
     timeout-minutes: 20
     strategy:
+      fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
+        include:
+          - runner: ubuntu-latest
+            arch: amd64
+            native: x86_64
+          - runner: macos-15
+            arch: arm64
+            native: arm64
+          - runner: macos-15-intel
+            arch: amd64
+            native: x86_64
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -21,10 +30,15 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
+          cache: false
+      - run: test "$(uname -m)" = "${{ matrix.native }}"
+      - run: test -z "$(gofmt -l .)"
       - run: go test ./...
       - run: go vet ./...
-      - run: go run ./cmd/sower-factory --version
-      - run: go run ./cmd/sower-factory --help
+      - name: Check installer shell scripts
+        run: |
+          for script in setup.sh scripts/build-release.sh scripts/test-install.sh; do sh -n "$script"; done
+          sh scripts/test-install.sh
 
   bundle:
     needs: test
@@ -37,32 +51,35 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
+          cache: false
       - name: Build release bundles
-        shell: bash
+        run: sh scripts/build-release.sh dist "${GITHUB_SHA}"
+      - name: Verify bundles and native binary
         run: |
-          set -euo pipefail
-          mkdir -p dist
-          version="dev-${GITHUB_SHA}"
-          if [[ "$GITHUB_REF" == refs/tags/* ]]; then version="$GITHUB_REF_NAME"; fi
-          commit="${GITHUB_SHA}"
-          for target in linux-amd64 linux-arm64 darwin-amd64 darwin-arm64; do
-            os="${target%-*}"; arch="${target##*-}"
-            stage="dist/sower-factory-${target}"
-            mkdir -p "$stage"
-            CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" go build -trimpath -ldflags "-s -w -X main.version=$version -X main.commit=$commit" -o "$stage/sower-factory" ./cmd/sower-factory
-            if [[ -f LICENSE ]]; then cp LICENSE "$stage/"; fi
-            tar -C dist -czf "dist/sower-factory-${target}.tar.gz" "sower-factory-${target}"
-            rm -rf "$stage"
-          done
           cd dist
-          sha256sum *.tar.gz > SHA256SUMS
+          sha256sum -c SHA256SUMS
+          for target in linux_amd64 linux_arm64 darwin_amd64 darwin_arm64; do
+            archive="sower-factory_${target}.tar.gz"
+            test "$(tar -tzf "$archive")" = sower-factory
+            test "$(tar -tvzf "$archive" | wc -l | tr -d ' ')" = 1
+          done
+          extracted="$(mktemp -d "${RUNNER_TEMP}/sower-factory.XXXXXX")"
+          trap 'rm -rf "$extracted"' EXIT
+          tar -xzf sower-factory_linux_amd64.tar.gz -C "$extracted"
+          test "$("$extracted/sower-factory" --version)" = "sower-factory ${GITHUB_SHA} (${GITHUB_SHA})"
       - uses: actions/upload-artifact@v4
         with:
-          name: sower-factory-bundles
-          path: dist/*
+          name: sower-factory-release-${{ github.sha }}
+          path: |
+            dist/sower-factory_linux_amd64.tar.gz
+            dist/sower-factory_linux_arm64.tar.gz
+            dist/sower-factory_darwin_amd64.tar.gz
+            dist/sower-factory_darwin_arm64.tar.gz
+            dist/setup.sh
+            dist/SHA256SUMS
 
   release:
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     needs: [test, bundle]
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -71,13 +88,25 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: sower-factory-bundles
+          name: sower-factory-release-${{ github.sha }}
           path: dist
-      - name: Verify and publish
+      - name: Publish commit release
         run: |
+          tag="build-${GITHUB_SHA}"
           cd dist
-          sha256sum --check SHA256SUMS
-          gh release create "$GITHUB_REF_NAME" *.tar.gz SHA256SUMS --generate-notes
+          sha256sum -c SHA256SUMS
+          if gh release view "$tag" >/dev/null 2>&1; then
+            if [ "$(gh release view "$tag" --json isDraft --jq .isDraft)" != true ]; then
+              echo "Published release $tag already exists; leaving it immutable"
+              exit 0
+            fi
+            gh release upload "$tag" sower-factory_linux_amd64.tar.gz sower-factory_linux_arm64.tar.gz sower-factory_darwin_amd64.tar.gz sower-factory_darwin_arm64.tar.gz setup.sh SHA256SUMS --clobber
+            gh release edit "$tag" --draft=false --latest --title "$tag" --notes "Build from commit $GITHUB_SHA"
+          else
+            gh release create "$tag" sower-factory_linux_amd64.tar.gz sower-factory_linux_arm64.tar.gz sower-factory_darwin_amd64.tar.gz sower-factory_darwin_arm64.tar.gz setup.sh SHA256SUMS --draft --title "$tag" --notes "Build from commit $GITHUB_SHA" --target "$GITHUB_SHA"
+            gh release edit "$tag" --draft=false --latest
+          fi
         env:
           GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
+          GH_REPO: sowerchurch/sower-ai-factory
+          GITHUB_SHA: ${{ github.sha }}

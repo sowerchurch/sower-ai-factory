@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"time"
@@ -229,6 +230,41 @@ func run(profile string, o Options, check bool) error {
 	if er = cfg.Validate(o.Enable); er != nil {
 		return er
 	}
+	if supportsSystemd(runtime.GOOS) {
+		exe, er := os.Executable()
+		if er != nil {
+			return er
+		}
+		execPath, er := systemdArg(exe)
+		if er != nil {
+			return er
+		}
+		profileArg, er := systemdArg(profile)
+		if er != nil {
+			return er
+		}
+		service := fmt.Sprintf("[Unit]\nDescription=Sower AI Factory (manual user service)\n\n[Service]\nType=oneshot\nUMask=0077\nKillMode=control-group\nExecStart=%s run-once --profile=%s\nTimeoutStartSec=%ds\n", execPath, profileArg, cfg.MaxRuntimeSeconds+300)
+		// A 15-minute cadence is deliberately conservative: this is not cheap or deterministic Jira polling.
+		timer := "[Unit]\nDescription=Schedule Sower AI Factory (manual user timer)\n\n[Timer]\nOnBootSec=10min\nOnUnitInactiveSec=15min\nAccuracySec=5min\nUnit=sower-ai-factory.service\n\n[Install]\nWantedBy=timers.target\n"
+		for _, f := range []embeddedFile{{"systemd/sower-ai-factory.service", []byte(service)}, {"systemd/sower-ai-factory.timer", []byte(timer)}} {
+			rel := f.rel
+			files[rel] = digest(f.data)
+			if check {
+				got, _, exists, er := readRegular(filepath.Join(profile, filepath.FromSlash(rel)), 1<<20, true)
+				if er != nil || !exists || !equal(got, f.data) {
+					return fmt.Errorf("installed file is missing or differs: %s; run install", rel)
+				}
+				continue
+			}
+			op, er := plan(profile, rel, f.data, prev, legacy[rel])
+			if er != nil {
+				return er
+			}
+			if op != nil {
+				ops = append(ops, *op)
+			}
+		}
+	}
 	if !check {
 		if er = checkRecovery(cfg.StateDir); er != nil {
 			return er
@@ -313,6 +349,33 @@ func run(profile string, o Options, check bool) error {
 		return e
 	}
 	return transact(profile, ops)
+}
+
+func supportsSystemd(goos string) bool { return goos == "linux" }
+
+// systemdArg quotes an argument according to systemd's ExecStart word syntax.
+// Percent must be doubled because systemd expands specifiers after parsing.
+func systemdArg(s string) (string, error) {
+	var b strings.Builder
+	b.WriteByte('"')
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			return "", errors.New("systemd path contains unsupported control character")
+		}
+		switch r {
+		case '\\', '"':
+			b.WriteByte('\\')
+			b.WriteRune(r)
+		case '$':
+			b.WriteString("$$") // systemd's literal-dollar escape; no environment expansion
+		case '%':
+			b.WriteString("%%") // literal, not a systemd specifier
+		default:
+			b.WriteRune(r)
+		}
+	}
+	b.WriteByte('"')
+	return b.String(), nil
 }
 
 type embeddedFile struct {

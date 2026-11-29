@@ -6,7 +6,9 @@ import (
 	"errors"
 	"github.com/sowerchurch/sower-ai-factory/internal/config"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"testing"
@@ -72,6 +74,89 @@ func TestInstallRejectsActiveLockAndAuthoritativeDBConflict(t *testing.T) {
 		}
 		f.Close()
 	}
+}
+
+func TestInstallRendersManualGoUnitsWithoutActivation(t *testing.T) {
+	if !supportsSystemd(runtime.GOOS) {
+		t.Skip("systemd artifacts are Linux-only")
+	}
+	effectiveUID = func() int { return 501 }
+	defer func() { effectiveUID = os.Geteuid }()
+	p := filepath.Join(t.TempDir(), "profile with spaces")
+	fakeCompanion(t, p)
+	if err := Install(p, Options{}); err != nil {
+		t.Fatal(err)
+	}
+	svc, err := os.ReadFile(filepath.Join(p, "systemd", "sower-ai-factory.service"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(svc)
+	exeArg, _ := systemdArg(mustExecutable(t))
+	profileArg, _ := systemdArg(p)
+	if !strings.Contains(text, `ExecStart=`+exeArg+` run-once --profile=`+profileArg) {
+		t.Fatalf("service has unexpected command/path quoting: %s", text)
+	}
+	if !strings.Contains(text, "TimeoutStartSec=3900") || !strings.Contains(text, "UMask=0077") || !strings.Contains(text, "KillMode=control-group") {
+		t.Fatal("service lacks runtime-derived bound or hardening")
+	}
+	timer, err := os.ReadFile(filepath.Join(p, "systemd", "sower-ai-factory.timer"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(timer), "OnUnitInactiveSec=15min") || strings.Contains(string(timer), "Persistent=true") {
+		t.Fatalf("unsafe timer schedule: %s", timer)
+	}
+	if err := Check(p); err != nil {
+		t.Fatalf("Check after install: %v", err)
+	}
+	if err := Install(p, Options{}); err != nil {
+		t.Fatalf("repeat install: %v", err)
+	}
+	if err := Check(p); err != nil {
+		t.Fatalf("Check after repeat install: %v", err)
+	}
+	if analyzer, err := exec.LookPath("systemd-analyze"); err == nil {
+		cmd := exec.Command(analyzer, "verify", filepath.Join(p, "systemd", "sower-ai-factory.service"), filepath.Join(p, "systemd", "sower-ai-factory.timer"))
+		if output, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("systemd-analyze verify: %v\n%s", err, output)
+		}
+	}
+}
+
+func TestSystemdArtifactsAreLinuxOnly(t *testing.T) {
+	for _, goos := range []string{"darwin", "windows", "freebsd"} {
+		if supportsSystemd(goos) {
+			t.Fatalf("unexpected systemd support for %s", goos)
+		}
+	}
+	if !supportsSystemd("linux") {
+		t.Fatal("Linux systemd support missing")
+	}
+}
+
+func TestSystemdArgPreservesLiteralPathCharacters(t *testing.T) {
+	input := `a b%$"\c`
+	got, err := systemdArg(input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := `"a b%%$$\"\\c"`
+	if got != want {
+		t.Fatalf("systemdArg(%q) = %q, want %q", input, got, want)
+	}
+	if _, err := systemdArg("bad\npath"); err == nil {
+		t.Fatal("control character accepted")
+	}
+}
+
+func mustExecutable(t *testing.T) string {
+	t.Helper()
+	p, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return p
 }
 
 func TestTransactionRollbackRestoresRuntimeAndManifest(t *testing.T) {
