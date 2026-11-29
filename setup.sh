@@ -52,4 +52,8 @@ if [ "$platform" = linux ]; then mv -fT "$stage" "$target" || fail 'cannot insta
 else mv -fh "$stage" "$target" || fail 'cannot install sower-factory'; fi
 stage=
 printf 'Installed sower-factory to %s\n' "$target"
-case ":${PATH:-}:" in *:"$dest":*) ;; *) printf 'Add %s to your PATH to run sower-factory.\n' "$dest";; esac
+case ":${PATH:-}:" in
+ *:"$dest":*) ;;
+ *) quoted_dest=$(printf '%s' "$dest" | sed "s/'/'\\\\''/g")
+    printf "Add this to your shell to run sower-factory:\nexport PATH='%s':\"\$PATH\"\n" "$quoted_dest";;
+esac
