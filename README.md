@@ -223,6 +223,17 @@ The runner persists intent before starting OpenCode. Failures, missing/malformed
 
 After Ctrl-C, you can run `run-once` again without manual recovery when the runner verifies that its worker group stopped. The next invocation receives the interrupted context and must reconcile prior work and remote effects before selecting work. Uncertain cleanup, crashes, and existing `recovery_required` checkpoints still require investigation and `recover`; cancellation does not undo external actions.
 
+Failures durably confirmed to have occurred before a worker started are
+automatically unblocked on the next attempt, without deleting their history or
+task context. An incomplete launch record is not proof that no worker started.
+Connection resets such as `ECONNRESET` remain ambiguous and are not cleared
+automatically, even when the recorded process is gone.
+
+When investigation is required, the error identifies the interrupted run and
+prints commands for its profile to inspect status/logs and record recovery.
+Follow those commands only after checking the worker and any external actions;
+recovery does not undo Jira updates, pushes or PR creation.
+
 ```sh
 sower-factory status --json
 sower-factory cancel SOW-123

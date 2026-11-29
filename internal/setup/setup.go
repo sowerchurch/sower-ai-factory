@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/sowerchurch/sower-ai-factory/internal/config"
+	"github.com/sowerchurch/sower-ai-factory/internal/recovery"
 	_ "modernc.org/sqlite"
 )
 
@@ -264,7 +265,7 @@ func run(profile string, o Options, check bool) error {
 		}
 	}
 	if !check {
-		if er = checkRecovery(cfg.StateDir); er != nil {
+		if er = checkRecovery(cfg.StateDir, cfg.ProfileDir, cfg.SourcePath); er != nil {
 			return er
 		}
 	}
@@ -530,7 +531,7 @@ func readRegular(path string, limit int64, private bool) ([]byte, os.FileInfo, b
 	}
 	return b, st, true, nil
 }
-func checkRecovery(state string) error {
+func checkRecovery(state, profile, configPath string) error {
 	if e := config.RejectSymlinks(state); e != nil {
 		return e
 	}
@@ -547,8 +548,10 @@ func checkRecovery(state string) error {
 		if _, ok := v["state"].(string); !ok {
 			return errors.New("checkpoint is malformed; human investigation required")
 		}
-		if v["state"] == "running" || v["state"] == "recovery_required" {
-			return errors.New("interrupted run requires human investigation and recovery")
+		if v["state"] == "running" || v["state"] == "recovery_required" || v["state"] == "launch_failed" {
+			if !recovery.ProvenNoLaunch(v) {
+				return recovery.Diagnostic(stringField(v, "run_id"), stringField(v, "state"), stringField(v, "reason"), profile, configPath)
+			}
 		}
 		checkpointValue = v
 	} else if !os.IsNotExist(e) {
@@ -577,8 +580,10 @@ func checkRecovery(state string) error {
 		if checkpointValue != nil && (len(latest) == 0 || !sameCheckpoint(checkpointValue, latest)) {
 			return errors.New("SQLite run state disagrees with checkpoint.json; human reconciliation required")
 		}
-		if interrupted(latest) {
-			return errors.New("interrupted run requires human investigation and recovery")
+		if interrupted(latest) || latest["state"] == "launch_failed" {
+			if !recovery.ProvenNoLaunch(latest) {
+				return recovery.Diagnostic(stringField(latest, "run_id"), stringField(latest, "state"), stringField(latest, "reason"), profile, configPath)
+			}
 		}
 	}
 	runDB := filepath.Join(state, "runs.sqlite3")
@@ -668,6 +673,8 @@ func interrupted(v map[string]any) bool {
 	s, _ := v["state"].(string)
 	return s == "running" || s == "recovery_required"
 }
+func stringField(v map[string]any, key string) string { s, _ := v[key].(string); return s }
+
 func sameCheckpoint(a, b map[string]any) bool {
 	as, aok := a["state"].(string)
 	bs, bok := b["state"].(string)

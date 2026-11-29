@@ -31,6 +31,7 @@ type Config struct {
 	GitHubRepo             string           `json:"github_repo"`
 	Statuses               map[string]any   `json:"statuses"`
 	Raw                    map[string]any   `json:"-"`
+	SourcePath             string           `json:"-"`
 }
 
 var defaults = map[string]any{"version": 1, "enabled": false, "jira_base_url": "https://sowerchurch.atlassian.net", "jira_project": "SOW", "task_type_id": "10003", "authorized_account_ids": []any{}, "project_dir": "~/projetos/sower-monorepo", "profile_dir": "", "state_dir": "", "max_runtime_seconds": 3600, "opencode_bin": "opencode", "auto_approve": false, "allow_push": false, "allowed_paths": []any{"apps/api-v2", "apps/web"}, "operator_authorizations": []any{}, "github_repo": "sowerchurch/sower-monorepo", "statuses": map[string]any{}}
@@ -121,6 +122,7 @@ func Parse(b []byte, path string) (Config, error) {
 	if e = c.Validate(false); e != nil {
 		return Config{}, e
 	}
+	c.SourcePath = abs
 	return c, nil
 }
 func decode(m, raw map[string]any) (Config, error) {

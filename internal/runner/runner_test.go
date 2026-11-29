@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/sowerchurch/sower-ai-factory/internal/config"
+	"github.com/sowerchurch/sower-ai-factory/internal/recovery"
 	"io"
 	"os"
 	"os/exec"
@@ -263,6 +264,58 @@ func TestInterruptedCheckpointIsRetryable(t *testing.T) {
 	}
 	if cp["state"] != "idle" {
 		t.Fatalf("retry state = %v, want idle", cp["state"])
+	}
+}
+
+func TestProvenStartFailureCanRetryAndAmbiguousStatesFailClosed(t *testing.T) {
+	c, _ := runtimeFixture(t, "idle")
+	if err := os.MkdirAll(c.StateDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	contextPath := filepath.Join(c.StateDir, "task-context.json")
+	savedContext := []byte(`{"task":"SOW-123","checkpoint":"blocked"}`)
+	if err := os.WriteFile(contextPath, savedContext, 0600); err != nil {
+		t.Fatal(err)
+	}
+	worker := c.OpenCodeBin
+	c.OpenCodeBin = filepath.Join(t.TempDir(), "missing-worker")
+	err := Run(context.Background(), c, io.Discard)
+	if err == nil || !strings.Contains(err.Error(), "worker did not start") {
+		t.Fatalf("Run error = %v", err)
+	}
+	cp, err := Status(c)
+	if err != nil || !recovery.ProvenNoLaunch(cp) {
+		t.Fatalf("checkpoint=%v err=%v", cp, err)
+	}
+	c.OpenCodeBin = worker
+	if err = Run(context.Background(), c, io.Discard); err != nil {
+		t.Fatalf("retry: %v", err)
+	}
+	if got, err := os.ReadFile(contextPath); err != nil || !bytes.Equal(got, savedContext) {
+		t.Fatalf("retry changed task context: %q, %v", got, err)
+	}
+	db, err := sqlOpen(filepath.Join(c.StateDir, "factory.sqlite3"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var failedState string
+	if err := db.QueryRow("SELECT state FROM runs WHERE run_id = ?", cp["run_id"]).Scan(&failedState); err != nil || failedState != "launch_failed" {
+		t.Fatalf("failed-launch history not preserved: %q, %v", failedState, err)
+	}
+	for _, bad := range []map[string]any{
+		{"state": "running", "run_id": "r", "launch_stage": "spawn_pending"},
+		{"state": "launch_failed", "run_id": "r", "launch_stage": "spawn_pending"},
+		{"state": "launch_failed", "run_id": "r", "launch_stage": "start_failed_no_child", "pid": 123},
+		{"state": "launch_failed", "run_id": "r", "launch_stage": "start_failed_no_child", "uncertain_launch": true},
+	} {
+		if err = saveCheckpoint(c.StateDir, bad); err != nil {
+			t.Fatal(err)
+		}
+		err = Run(context.Background(), c, io.Discard)
+		if err == nil || !strings.Contains(err.Error(), "sower-factory status --profile") || !strings.Contains(err.Error(), "sower-factory logs --profile") || !strings.Contains(err.Error(), "--stderr") || !strings.Contains(err.Error(), "'run:r'") {
+			t.Fatalf("expected actionable fail-closed error, got %v", err)
+		}
 	}
 }
 
