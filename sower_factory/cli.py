@@ -4,6 +4,7 @@ from contextlib import contextmanager
 import fcntl
 import json
 import os
+import re
 from pathlib import Path
 import signal
 import shutil
@@ -280,18 +281,72 @@ def quiescent(identity):
 
 def terminate(proc, identity):
     current = process(proc.pid)
-    if current and identity and all(current[k] == identity[k] for k in ('pid', 'start', 'group', 'session', 'boot')):
-        os.killpg(identity['group'], signal.SIGTERM)
+    leader_matches = bool(current and identity and all(current[k] == identity[k] for k in ('pid', 'start', 'group', 'session', 'boot')))
+    if current and not leader_matches:
+        return
+    # Group membership is the independent proof needed once the leader is reaped.
+    if leader_matches or group_members(identity):
         try:
-            proc.wait(timeout=3)
-        except subprocess.TimeoutExpired:
-            current = process(proc.pid)
-            if current and current['start'] == identity['start']:
+            os.killpg(identity['group'], signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        deadline = time.monotonic() + 3
+        while group_members(identity) and time.monotonic() < deadline:
+            proc.poll()
+            time.sleep(.05)
+        if group_members(identity):
+            try:
                 os.killpg(identity['group'], signal.SIGKILL)
+            except ProcessLookupError:
+                pass
     try:
         proc.wait(timeout=3)
     except subprocess.TimeoutExpired:
         pass
+
+
+def group_members(identity):
+    if not identity or Path('/proc/sys/kernel/random/boot_id').read_text().strip() != identity.get('boot'):
+        return []
+    members = []
+    for entry in Path('/proc').iterdir():
+        if entry.name.isdigit():
+            member = process(entry.name)
+            if (member and member['group'] == identity.get('group') and
+                    member['session'] == identity.get('session') and member['state'] not in ('Z', 'X')):
+                members.append(member)
+    return members
+
+
+def cancel_path(state, rid):
+    if not isinstance(rid, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,64}', rid):
+        raise ValueError('invalid cancellation run id')
+    return safe(state / ('cancel-request-' + rid + '.json'))
+
+
+def cancellation_pending(state, rid):
+    request = read(cancel_path(state, rid))
+    if request:
+        return request.get('run_id') == rid
+    # Compatibility with pre-per-run request files. Unbound legacy requests apply
+    # only to the checkpoint observed when reconciling, never to a later run.
+    legacy = read(state / 'cancel-request.json')
+    return bool(legacy and (legacy.get('run_id') == rid or 'run_id' not in legacy))
+
+
+def reconcile_cancel(state, checkpoint):
+    rid = checkpoint.get('run_id')
+    if isinstance(rid, str) and re.fullmatch(r'[A-Za-z0-9_-]{1,64}', rid):
+        path = cancel_path(state, rid)
+        request = read(path)
+        if request and checkpoint.get('state') not in ('running', 'recovery_required'):
+            path.unlink()
+    legacy = safe(state / 'cancel-request.json')
+    if legacy.exists():
+        request = read(legacy)
+        if (request.get('run_id') != rid or
+                checkpoint.get('state') not in ('running', 'recovery_required')):
+            legacy.unlink()
 
 
 @contextmanager
@@ -373,14 +428,14 @@ def once(c, state):
             save(cp, intent)
             deadline = time.monotonic() + c['max_runtime_seconds']
             while proc.poll() is None:
-                if stopped[0] or (state / 'cancel-request.json').exists():
+                if stopped[0] or cancellation_pending(state, rid):
                     raise ValueError('cancelled; inspect task and external operations before recovery')
                 if time.monotonic() >= deadline or log.stat().st_size > 8 * 1024 * 1024:
                     raise ValueError('OpenCode exceeded runtime/log bound')
                 time.sleep(.1)
             if proc.returncode != 0 or not quiescent(identity):
                 raise ValueError('OpenCode failed or surviving worker group is uncertain')
-            if stopped[0] or (state / 'cancel-request.json').exists():
+            if stopped[0] or cancellation_pending(state, rid):
                 raise ValueError('cancellation observed before recording result')
         events = event_stream(log)
         children = child_session_ids(events)
@@ -421,9 +476,16 @@ def once(c, state):
         print(json.dumps(data))
         return 0
     except BaseException:
+        cleanup_failed = False
         if proc is not None:
-            terminate(proc, identity)
-        intent.update(state='recovery_required', reason='invocation uncertain; investigate before recovery')
+            try:
+                terminate(proc, identity)
+            except BaseException:
+                cleanup_failed = True
+        reason = 'invocation uncertain; investigate before recovery'
+        if cleanup_failed:
+            reason += '; process cleanup uncertain'
+        intent.update(state='recovery_required', reason=reason)
         intent['companion_source'] = verified_source
         if children:
             intent['child_sessions'] = children
@@ -466,10 +528,14 @@ def main(argv=None):
             if current.get('state') not in ('running', 'recovery_required'):
                 print('No running invocation to cancel; no request created.')
                 return 0
-            save(state / 'cancel-request.json', {'issue': args.issue, 'requested': time.time()})
+            if args.issue and current.get('result', {}).get('task') not in (None, args.issue):
+                raise ValueError('requested issue does not match active invocation')
+            rid = current.get('run_id')
+            save(cancel_path(state, rid), {'issue': args.issue, 'run_id': rid, 'requested': time.time()})
             print('Cancellation requested; artifacts preserved. Investigate remote/detached operations.')
             return 0
         with locked(state):
+            reconcile_cancel(state, read(cp))
             if args.command == 'recover':
                 if not args.reason or not args.reason.strip():
                     raise ValueError('recover requires --reason after human investigation')
@@ -483,12 +549,14 @@ def main(argv=None):
                 # Missing identity is the spawn crash window: --reason records human reconciliation.
                 old.update(state='recovered', recovery_reason=args.reason)
                 save(cp, old)
+                if old.get('run_id') is not None:
+                    request = cancel_path(state, old['run_id'])
+                    if request.exists():
+                        request.unlink()
                 request = safe(state / 'cancel-request.json')
                 if request.exists():
                     request.unlink()
                 return 0
-            if (state / 'cancel-request.json').exists():
-                raise ValueError('pending cancellation; investigate and recover before another invocation')
             return once(c, state)
     except (ValueError, OSError, subprocess.SubprocessError, sqlite3.Error) as exc:
         print('factory: ' + str(exc), file=sys.stderr)

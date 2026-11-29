@@ -2,8 +2,8 @@
 Description=Sower AI Factory periodic run
 
 [Timer]
-OnBootSec=60
-OnUnitInactiveSec=60
+OnBootSec=300
+OnUnitInactiveSec=300
 Persistent=false
 Unit=sower-ai-factory.service
 
