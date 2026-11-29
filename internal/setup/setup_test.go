@@ -20,7 +20,7 @@ func TestBundledGuardrailsAllowOnlyNamedQAWaivers(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := string(b)
-	for _, phrase := range []string{"Quality gate waivers", "delivery-stop/verdict rule", "failed/unknown", "independent review of the actual final commit", "readiness change"} {
+	for _, phrase := range []string{"Quality gate waivers", "delivery-stop/verdict rule", "failed/unknown", "independent review of the actual final commit", "readiness change", "An unrun waived check remains unknown"} {
 		if !strings.Contains(s, phrase) {
 			t.Errorf("guardrails missing %q", phrase)
 		}

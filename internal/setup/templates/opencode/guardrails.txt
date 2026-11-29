@@ -108,8 +108,10 @@ Artifacts, visibility and validation
 - No automatic merge, deployment, production migration, credential changes or
   production data access. Do not inherit broad MCP privileges into worker lanes.
 - Run focused checks during implementation and relevant integrated gates on the
-  actual final candidate. Record tested commit, working-tree state, commands,
-  outcomes and environment assumptions. Keep pre-existing failures distinct.
+  actual final candidate, except a named eligible check explicitly waived under
+  the authorized QA waiver rule below. An unrun waived check remains unknown,
+  never passed. Record tested commit, working-tree state, commands, outcomes and
+  environment assumptions. Keep pre-existing failures distinct.
 - Never weaken tests, security checks or acceptance criteria to report success.
   An interrupted check is unknown, not passed or failed. Independent review is
   required before claiming ready for review. Human acceptance defines Done.
