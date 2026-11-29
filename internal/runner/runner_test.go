@@ -141,6 +141,20 @@ func TestHelperProcess(t *testing.T) {
 	os.Exit(0)
 }
 
+func TestPromptIncludesActionScopedTriageWithoutBypass(t *testing.T) {
+	for _, required := range []string{
+		"blocker scopes to its affected action", "without extra triage approval",
+		"Do not dispatch the blocked Task", "duplicate an active worker",
+		"blindly rerun checks", "smallest necessary human decision",
+		"Baseline failures remain failures", "independent final-commit review",
+		"do not continue after stop/cancel", "Triage alone authorizes no repairs",
+	} {
+		if !strings.Contains(prompt, required) {
+			t.Errorf("prompt missing instruction %q", required)
+		}
+	}
+}
+
 func runtimeFixture(t *testing.T, mode string) (config.Config, string) {
 	t.Helper()
 	root := t.TempDir()
