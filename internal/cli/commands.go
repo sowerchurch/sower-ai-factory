@@ -7,11 +7,16 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"syscall"
 
+	"github.com/sowerchurch/sower-ai-factory/internal/config"
 	"github.com/sowerchurch/sower-ai-factory/internal/runner"
 	"github.com/sowerchurch/sower-ai-factory/internal/setup"
 )
+
+var startDoctor = runner.Doctor
+var startRun = runner.Run
 
 func builtinCommands() []command {
 	return []command{
@@ -22,6 +27,12 @@ func builtinCommands() []command {
 				fs.BoolVar(&i.enable, "enable", false, "consent to enabling automatic tools; does not approve tasks")
 			}, run: install},
 		{name: CommandCheck, usage: "[flags]", profile: true, run: check},
+		{name: CommandStart, usage: "[flags] [--account-id ID] [--project-dir DIR] [--enable]", profile: true,
+			configure: func(fs *flag.FlagSet, i *invocation) {
+				fs.StringVar(&i.account, "account-id", "", "account ID")
+				fs.StringVar(&i.project, "project-dir", "", "project directory")
+				fs.BoolVar(&i.enable, "enable", false, "consent to enabling automatic tools; does not approve tasks")
+			}, run: start},
 		{name: CommandDoctor, usage: "[flags] [--json]", profile: true, runtime: true, configure: jsonFlag, run: doctor},
 		{name: CommandRunOnce, usage: "[flags]", profile: true, runtime: true, run: runOnce},
 		{name: CommandStatus, usage: "[flags] [--json]", profile: true, runtime: true, configure: jsonFlag, run: status},
@@ -96,9 +107,6 @@ func validateRecover(i *invocation, args []string) error {
 }
 
 func install(i *invocation) error {
-	if err := preflightMigration(); err != nil {
-		return err
-	}
 	if err := setup.Install(i.profile, setup.Options{AccountID: i.account, ProjectDir: i.project, Enable: i.enable}); err != nil {
 		return err
 	}
@@ -154,10 +162,37 @@ func logs(i *invocation) error {
 }
 
 func runOnce(i *invocation) error {
-	if err := preflightMigration(); err != nil {
-		return err
-	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	return runner.Run(ctx, i.cfg, i.out)
+	return runner.Run(ctx, i.cfg, i.out, i.errOut)
+}
+
+func start(i *invocation) error {
+	fmt.Fprintln(i.errOut, "Preparing profile...")
+	if err := setup.Install(i.profile, setup.Options{AccountID: i.account, ProjectDir: i.project, Enable: i.enable}); err != nil {
+		return err
+	}
+	if err := setup.Check(i.profile); err != nil {
+		return err
+	}
+	path := filepath.Join(i.profile, "factory", "runtime.json")
+	cfg, err := config.Load(path)
+	if err != nil {
+		return err
+	}
+	if err := cfg.Validate(false); err != nil {
+		return err
+	}
+	if !cfg.Enabled || !cfg.AutoApprove {
+		return errors.New("automatic tools are disabled; rerun start with --enable to explicitly consent (this does not approve tasks)")
+	}
+	i.cfg = cfg
+	report, healthy := startDoctor(i.cfg)
+	if !healthy {
+		return fmt.Errorf("doctor found issues; unknown checks are not healthy: %v", report)
+	}
+	fmt.Fprintln(i.errOut, "Local readiness checks passed; model/MCP authentication is not verified.")
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	return startRun(ctx, i.cfg, i.out, i.errOut)
 }

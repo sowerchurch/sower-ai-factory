@@ -23,7 +23,7 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-//go:embed templates/** legacy-install-hashes.json
+//go:embed templates/**
 var bundle embed.FS
 
 type Options struct {
@@ -47,7 +47,6 @@ type operation struct {
 	old    []byte
 	exists bool
 	mode   os.FileMode
-	remove bool
 }
 
 func run(profile string, o Options, check bool) error {
@@ -150,7 +149,6 @@ func run(profile string, o Options, check bool) error {
 	}
 	files := map[string]string{}
 	ops := []operation{}
-	legacy := legacyHashes()
 	for _, it := range entries {
 		rel := filepath.ToSlash(it.rel)
 		if rel != "factory/runtime.json" {
@@ -159,7 +157,7 @@ func run(profile string, o Options, check bool) error {
 		if rel == "factory/runtime.json" {
 			continue
 		}
-		op, er := plan(profile, rel, it.data, prev, legacy[rel])
+		op, er := plan(profile, rel, it.data, prev)
 		if er != nil {
 			return er
 		}
@@ -256,7 +254,7 @@ func run(profile string, o Options, check bool) error {
 				}
 				continue
 			}
-			op, er := plan(profile, rel, f.data, prev, legacy[rel])
+			op, er := plan(profile, rel, f.data, prev)
 			if er != nil {
 				return er
 			}
@@ -290,7 +288,7 @@ func run(profile string, o Options, check bool) error {
 		if !equal(rt, runtimeData) && o.Enable {
 			return errors.New("runtime configuration differs; run install")
 		}
-		return checkStale(profile, prev, files)
+		return nil
 	}
 	if _, er := os.Stat(runtimePath); os.IsNotExist(er) || !equal(rt, runtimeData) {
 		old := rt
@@ -300,44 +298,6 @@ func run(profile string, o Options, check bool) error {
 			exists = false
 		}
 		ops = append(ops, operation{path: runtimePath, data: runtimeData, old: old, exists: exists, mode: runtimeMode})
-	}
-	stale := map[string]bool{}
-	for name := range prev {
-		if strings.HasPrefix(name, "lib/sower_factory/") {
-			stale[name] = true
-		}
-	}
-	for name := range legacy {
-		if strings.HasPrefix(name, "lib/sower_factory/") {
-			stale[name] = true
-		}
-	}
-	for name := range stale {
-		base := strings.TrimPrefix(name, "lib/sower_factory/")
-		if base == name || strings.ContainsAny(base, "/\\") || !strings.HasSuffix(base, ".py") || base == ".py" {
-			return errors.New("invalid managed runtime path in manifest; no files were changed")
-		}
-		p := filepath.Join(profile, filepath.FromSlash(name))
-		if e = config.RejectSymlinks(p); e != nil {
-			return e
-		}
-		old, st, exists, er := readRegular(p, 1<<20, true)
-		if er != nil {
-			return er
-		}
-		if !exists {
-			continue
-		}
-		owned := digest(old) == prev[name]
-		for _, h := range legacy[name] {
-			if digest(old) == h {
-				owned = true
-			}
-		}
-		if !owned {
-			return fmt.Errorf("local destination conflict: %s; preserve or reconcile your local edits", name)
-		}
-		ops = append(ops, operation{path: p, old: old, exists: true, mode: st.Mode().Perm(), remove: true})
 	}
 	if e = verifyCompanion(profile); e != nil {
 		return e
@@ -410,7 +370,7 @@ func bundleFiles() ([]embeddedFile, error) {
 	e := walk("templates")
 	return out, e
 }
-func plan(profile, rel string, data []byte, previous map[string]string, legacy []string) (*operation, error) {
+func plan(profile, rel string, data []byte, previous map[string]string) (*operation, error) {
 	p := filepath.Join(profile, filepath.FromSlash(rel))
 	if e := config.RejectSymlinks(p); e != nil {
 		return nil, e
@@ -426,9 +386,6 @@ func plan(profile, rel string, data []byte, previous map[string]string, legacy [
 		return nil, nil
 	}
 	owned := digest(old) == previous[rel]
-	for _, h := range legacy {
-		owned = owned || digest(old) == h
-	}
 	if !owned {
 		return nil, fmt.Errorf("local destination conflict: %s; preserve or reconcile your local edits", rel)
 	}
@@ -465,14 +422,8 @@ func transact(profile string, ops []operation) error {
 		if exists != op.exists || !equal(now, op.old) {
 			return rollback(fmt.Errorf("destination changed during installation: %s", op.path), published, created)
 		}
-		if op.remove {
-			if e = os.Remove(op.path); e != nil {
-				return rollback(e, published, created)
-			}
-		} else {
-			if e = publishFile(op.path, op.data, 0600); e != nil {
-				return rollback(e, published, created)
-			}
+		if e = publishFile(op.path, op.data, 0600); e != nil {
+			return rollback(e, published, created)
 		}
 		published = append(published, op)
 		if e = syncDir(filepath.Dir(op.path)); e != nil {
@@ -486,17 +437,6 @@ func rollback(cause error, pub []operation, dirs []string) error {
 	for i := len(pub) - 1; i >= 0; i-- {
 		op := pub[i]
 		now, _, exists, e := readRegular(op.path, 1<<20, false)
-		if op.remove {
-			if e == nil && !exists {
-				if e = publishFile(op.path, op.old, op.mode); e == nil {
-					e = syncDir(filepath.Dir(op.path))
-				}
-				if e != nil {
-					rollbackErrors = append(rollbackErrors, fmt.Errorf("restore %s: %w", op.path, e))
-				}
-			}
-			continue
-		}
 		if e != nil || !exists || !equal(now, op.data) {
 			continue
 		}
@@ -590,32 +530,6 @@ func readRegular(path string, limit int64, private bool) ([]byte, os.FileInfo, b
 	}
 	return b, st, true, nil
 }
-func legacyHashes() map[string][]string {
-	b, _ := bundle.ReadFile("legacy-install-hashes.json")
-	m := map[string][]string{}
-	_ = json.Unmarshal(b, &m)
-	return m
-}
-func checkStale(profile string, prev, current map[string]string) error {
-	legacy := legacyHashes()
-	for n := range legacy {
-		if strings.HasPrefix(n, "lib/sower_factory/") {
-			p := filepath.Join(profile, filepath.FromSlash(n))
-			if _, e := os.Lstat(p); e == nil {
-				return fmt.Errorf("obsolete managed runtime file remains: %s; run install", n)
-			}
-		}
-	}
-	for n := range prev {
-		if strings.HasPrefix(n, "lib/sower_factory/") {
-			if _, e := os.Lstat(filepath.Join(profile, filepath.FromSlash(n))); e == nil {
-				return fmt.Errorf("obsolete managed runtime file remains: %s; run install", n)
-			}
-		}
-	}
-	return nil
-}
-
 func checkRecovery(state string) error {
 	if e := config.RejectSymlinks(state); e != nil {
 		return e
@@ -667,15 +581,15 @@ func checkRecovery(state string) error {
 			return errors.New("interrupted run requires human investigation and recovery")
 		}
 	}
-	legacy := filepath.Join(state, "runs.sqlite3")
-	if e := config.RejectSymlinks(legacy); e != nil {
+	runDB := filepath.Join(state, "runs.sqlite3")
+	if e := config.RejectSymlinks(runDB); e != nil {
 		return e
 	}
-	if st, e := os.Lstat(legacy); e == nil {
+	if st, e := os.Lstat(runDB); e == nil {
 		if !st.Mode().IsRegular() {
-			return errors.New("legacy run database is not regular")
+			return errors.New("run database is not regular")
 		}
-		db, e := sql.Open("sqlite", "file:"+legacy+"?mode=ro")
+		db, e := sql.Open("sqlite", "file:"+runDB+"?mode=ro")
 		if e != nil {
 			return e
 		}
@@ -698,11 +612,11 @@ func checkRecovery(state string) error {
 				}
 				var v map[string]any
 				if json.Unmarshal([]byte(p), &v) != nil {
-					return errors.New("malformed legacy run payload requires human reconciliation")
+					return errors.New("malformed run database payload requires human reconciliation")
 				}
 				phase, _ := v["phase"].(string)
 				if phase != "ABANDONED" && phase != "CANCELED" && phase != "COMPLETED" {
-					return errors.New("unfinished legacy runs require human reconciliation")
+					return errors.New("unfinished runs in run database require human reconciliation")
 				}
 			}
 			if e = rows.Err(); e != nil {
@@ -745,7 +659,7 @@ func acquireDispatcherLock(state string) (*os.File, error) {
 	}
 	if e = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); e != nil {
 		f.Close()
-		return nil, errors.New("another dispatcher (including legacy) holds dispatcher.lock")
+		return nil, errors.New("another dispatcher holds dispatcher.lock")
 	}
 	return f, nil
 }

@@ -2,8 +2,8 @@
 
 A supervised AI delivery runner written in Go. It launches **OpenCode** to find
 approved Jira Tasks, read their Confluence RFCs through your existing Atlassian
-MCP connection, and produce validated delivery artifacts. Python, Jira REST
-credentials, API tokens, and separate bot accounts are not required.
+MCP connection, and produce validated delivery artifacts. Jira REST credentials,
+API tokens, and separate bot accounts are not required.
 
 Linux and macOS are supported on x86-64 and ARM64. Windows is not supported.
 Installation never starts execution: every run is explicit unless you configure
@@ -140,6 +140,19 @@ sower-factory doctor
 
 Replace `VERIFIED_ACCOUNT_ID` before running. `--enable` sets `enabled` and `auto_approve`; it does **not** approve Tasks or start execution. An existing nonempty approval list is preserved. Installation without `--enable` does not disable an already-enabled profile.
 
+For setup and execution in one command, use `start` instead:
+
+```sh
+sower-factory start --project-dir "$HOME/projetos/sower-monorepo" \
+  --account-id VERIFIED_ACCOUNT_ID --enable
+```
+
+`start` prepares and checks the profile, checks local readiness, then runs one
+foreground invocation. It does not install external prerequisites, approve
+Tasks, start a daemon, or configure recurring polling. On an already-configured
+profile, use just `sower-factory start`. Tool-execution consent must already be
+configured or explicitly supplied with `--enable`.
+
 Upgrades preserve operator configuration, credentials, existing run data/worktrees, personal OpenCode settings and Companion stores. Unchanged managed files are upgraded using a hash manifest; locally edited managed files produce a named conflict instead of being overwritten.
 
 ## Configuration and authentication
@@ -153,7 +166,7 @@ Edit `<profile>/factory/runtime.json`:
 - `max_runtime_seconds`: invocation timeout, from 1 to 86400 seconds.
 - `allow_push`: defaults to false; instructs the agent to stop at validated local artifacts rather than publish a PR.
 
-Execution uses your **normal OpenCode user and project configuration**, including Atlassian OAuth and project agent routing. It does not redirect `XDG_CONFIG_HOME` to the factory profile or use legacy `factory/credentials.env`. In your usual OpenCode session, confirm Atlassian MCP and model authentication work for the same OS user. Never print or commit credentials or OAuth state.
+Execution uses your **normal OpenCode user and project configuration**, including Atlassian OAuth and project agent routing. It does not redirect `XDG_CONFIG_HOME` to the factory profile. In your usual OpenCode session, confirm Atlassian MCP and model authentication work for the same OS user. Never print or commit credentials or OAuth state.
 
 `check` validates installed managed files offline. `doctor` checks local runtime readiness; neither proves live model/MCP authentication or successful delivery.
 
@@ -170,6 +183,12 @@ sower-factory logs --follow
 sower-factory logs --stderr
 ```
 
+`run-once` stays in the foreground until the invocation finishes. Startup,
+activity summaries and a periodic heartbeat go to stderr, so a quiet worker
+does not look like a frozen terminal. A heartbeat proves supervision is still
+running, not that Jira work has progressed. The final structured result stays
+on stdout; inspect full events with `logs` in another terminal.
+
 `watch` observes state; it is not a polling scheduler. `logs` shows structured events, while `--stderr` selects diagnostics. Polling consumes model tokens even if no Task is ready.
 
 For recurring execution, choose your own scheduler and invoke `run-once` with the same profile and authenticated user environment. Linux setup includes optional systemd artifacts inside the profile, but never activates them. No scheduler is required on either platform; missed invocations are not automatically replayed by the CLI.
@@ -178,6 +197,7 @@ For recurring execution, choose your own scheduler and invoke `run-once` with th
 
 ```sh
 sower-factory install [--project-dir DIR] [--account-id ID] [--enable]
+sower-factory start [--project-dir DIR] [--account-id ID] [--enable]
 sower-factory check                     # Validate managed profile files offline
 sower-factory doctor [--json]           # Check local runtime readiness
 sower-factory run-once                  # Run one bounded polling/dispatch attempt
@@ -192,20 +212,10 @@ sower-factory --version
 
 Profile commands accept `--profile DIR`. Runtime commands also accept
 `--config FILE`; if both are supplied, the config must be inside the profile.
+Like `install` and `check`, `start` uses `--profile` rather than `--config`.
 `doctor` is intentionally offline and treats unknown readiness checks as
 unhealthy. `recover` records that a human investigated an uncertain run; it is
 not a shortcut for marking work successful.
-
-## Migrate from the Python/systemd installation
-
-Do not run the old dispatcher alongside the Go CLI. On Linux, `install` and `run-once` refuse detected legacy units in your conventional user unit directory and report manual migration steps. The CLI does not stop or remove them for you.
-
-1. Inspect and disable the old timer: `systemctl --user disable --now sower-ai-factory.timer`.
-2. Stop the old service: `systemctl --user stop sower-ai-factory.service`.
-3. Archive the known old service/timer files from `${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user`, then run `systemctl --user daemon-reload`. Move only files that actually exist; preserve custom units for investigation.
-4. Confirm no old worker remains, install the Go profile, and run `check`, `doctor` and `status` before explicit execution.
-
-Detection covers only that conventional directory, not every possible scheduler. Preserve historical databases, checkpoints and artifacts; do not clear state to bypass recovery. Python launch/service scripts and the old configure/check/start behavior of `make install` no longer apply.
 
 ## Interruption, cancellation and recovery
 
@@ -253,7 +263,7 @@ change application repository instructions without permission.
 
 Use sower-factory install/check/doctor for setup and report their offline limits.
 Verify live model/MCP access with read-only requests. Ask before --enable or
-run-once unless I explicitly authorized them. Setup is not Task approval.
+start/run-once unless I explicitly authorized them. Setup is not Task approval.
 Do not start a scheduler automatically, clear recovery state or duplicate a
 dispatcher. Investigate uncertain actions before requesting recovery approval.
 

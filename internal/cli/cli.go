@@ -24,6 +24,7 @@ const (
 	CommandCheck   Command = "check"
 	CommandDoctor  Command = "doctor"
 	CommandRunOnce Command = "run-once"
+	CommandStart   Command = "start"
 	CommandStatus  Command = "status"
 	CommandWatch   Command = "watch"
 	CommandLogs    Command = "logs"
@@ -44,7 +45,7 @@ type command struct {
 }
 
 type invocation struct {
-	out                                                  io.Writer
+	out, errOut                                          io.Writer
 	build                                                Options
 	commands                                             []command
 	profile, configPath, account, project, issue, reason string
@@ -66,7 +67,7 @@ func executeCommands(args []string, out, errOut io.Writer, build Options, comman
 	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
 		return errors.New("supported platforms are Linux and macOS")
 	}
-	i := &invocation{out: out, build: build, commands: commands}
+	i := &invocation{out: out, errOut: errOut, build: build, commands: commands}
 	if len(args) == 0 {
 		usage(out, commands)
 		return nil
@@ -126,7 +127,7 @@ func executeCommands(args []string, out, errOut io.Writer, build Options, comman
 			}
 		}
 		if !c.runtime && i.configPath != "" {
-			return errors.New("--config is not valid for install/check; use --profile")
+			return errors.New("--config is not valid for install/check/start; use --profile")
 		}
 	}
 	if c.runtime {
@@ -144,14 +145,6 @@ func executeCommands(args []string, out, errOut io.Writer, build Options, comman
 		i.cfg = cfg
 	}
 	return c.run(i)
-}
-
-func preflightMigration() error {
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return err
-	}
-	return migrationPreflight(runtime.GOOS, os.Getenv("XDG_CONFIG_HOME"), home)
 }
 
 func defaultProfileHelp() string {

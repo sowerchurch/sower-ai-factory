@@ -340,8 +340,20 @@ func TestCanceledRunWithUncertainGroupScanRequiresRecovery(t *testing.T) {
 
 func TestLiveRootSnapshotBeforeExitAndSeparatedStderr(t *testing.T) {
 	c, _ := runtimeFixture(t, "stream")
+	c.MaxRuntimeSeconds = 10
 	done := make(chan error, 1)
-	go func() { done <- Run(context.Background(), c, io.Discard) }()
+	progress := make(chan string, 16)
+	go func() { done <- Run(context.Background(), c, io.Discard, progressSignalWriter{progress}) }()
+	select {
+	case line := <-progress:
+		if !strings.Contains(line, "started") {
+			t.Fatalf("unexpected progress: %q", line)
+		}
+	case <-done:
+		t.Fatal("worker exited before startup progress was visible")
+	case <-time.After(time.Second):
+		t.Fatal("startup progress was not visible")
+	}
 	deadline := time.Now().Add(time.Second)
 	found := false
 	for time.Now().Before(deadline) {
@@ -363,7 +375,7 @@ func TestLiveRootSnapshotBeforeExitAndSeparatedStderr(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-	case <-time.After(3 * time.Second):
+	case <-time.After(12 * time.Second):
 		t.Fatal("run did not finish")
 	}
 	cp, err := Status(c)
@@ -380,6 +392,60 @@ func TestLiveRootSnapshotBeforeExitAndSeparatedStderr(t *testing.T) {
 	}
 }
 
+func TestProgressFailureDoesNotAffectRunOrStdout(t *testing.T) {
+	c, _ := runtimeFixture(t, "immediate")
+	var stdout bytes.Buffer
+	err := Run(context.Background(), c, &stdout, failingProgressWriter{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var result map[string]any
+	if err := json.Unmarshal(bytes.TrimSpace(stdout.Bytes()), &result); err != nil {
+		t.Fatalf("stdout is not result JSON: %q: %v", stdout.String(), err)
+	}
+	cp, err := Status(c)
+	if err != nil || cp["state"] != "idle" {
+		t.Fatalf("run did not complete: %v %v", cp, err)
+	}
+}
+
+func TestQuietHeartbeat(t *testing.T) {
+	c, _ := runtimeFixture(t, "sleep")
+	old := runHeartbeatInterval
+	runHeartbeatInterval = 10 * time.Millisecond
+	defer func() { runHeartbeatInterval = old }()
+	ctx, cancel := context.WithCancel(context.Background())
+	progress := make(chan string, 16)
+	done := make(chan error, 1)
+	go func() { done <- Run(ctx, c, io.Discard, progressSignalWriter{progress}) }()
+	for {
+		select {
+		case line := <-progress:
+			if strings.Contains(line, "still running") {
+				cancel()
+				if err := <-done; err == nil {
+					t.Fatal("cancelled run unexpectedly succeeded")
+				}
+				return
+			}
+		case <-time.After(5 * time.Second):
+			cancel()
+			t.Fatal("heartbeat was not emitted")
+		}
+	}
+}
+
+type progressSignalWriter struct{ lines chan<- string }
+
+func (w progressSignalWriter) Write(p []byte) (int, error) {
+	w.lines <- string(p)
+	return len(p), nil
+}
+
+type failingProgressWriter struct{}
+
+func (failingProgressWriter) Write([]byte) (int, error) { return 0, errors.New("progress unavailable") }
+
 func TestImmediateExitDrainsSessionEvent(t *testing.T) {
 	c, _ := runtimeFixture(t, "immediate")
 	if err := Run(context.Background(), c, io.Discard); err != nil {
@@ -391,14 +457,14 @@ func TestImmediateExitDrainsSessionEvent(t *testing.T) {
 	}
 }
 
-func TestStatusIsReadOnlyForLegacyCheckpointAndStaleState(t *testing.T) {
+func TestStatusIsReadOnlyForCompatibilityCheckpointAndStaleState(t *testing.T) {
 	c, _ := runtimeFixture(t, "idle")
 	if err := os.MkdirAll(c.StateDir, 0700); err != nil {
 		t.Fatal(err)
 	}
-	legacy := `{"run_id":"legacy-read","state":"running","last_activity":1}`
+	compatCheckpoint := `{"run_id":"checkpoint-read","state":"running","last_activity":1}`
 	p := filepath.Join(c.StateDir, "checkpoint.json")
-	if err := os.WriteFile(p, []byte(legacy), 0600); err != nil {
+	if err := os.WriteFile(p, []byte(compatCheckpoint), 0600); err != nil {
 		t.Fatal(err)
 	}
 	before, _ := os.Stat(p)
@@ -414,7 +480,7 @@ func TestStatusIsReadOnlyForLegacyCheckpointAndStaleState(t *testing.T) {
 		t.Fatal("status created SQLite DB")
 	}
 	if before.ModTime() != after.ModTime() {
-		t.Fatal("status migrated/touched legacy checkpoint")
+		t.Fatal("status migrated/touched compatibility checkpoint")
 	}
 }
 
@@ -464,7 +530,7 @@ func TestLogsFollowCancellationReturnsCleanly(t *testing.T) {
 	}
 }
 
-func TestSQLiteCheckpointAuthoritativeWhenLegacyProjectionFails(t *testing.T) {
+func TestSQLiteCheckpointAuthoritativeWhenCompatibilityProjectionFails(t *testing.T) {
 	dir := t.TempDir()
 	if err := os.Mkdir(filepath.Join(dir, "checkpoint.json"), 0700); err != nil {
 		t.Fatal(err)
@@ -784,9 +850,9 @@ func TestOldBootIsQuiescentWithoutSignalingCurrentPID(t *testing.T) {
 	}
 }
 
-func TestCheckpointLegacyAndCorruption(t *testing.T) {
+func TestCheckpointCompatibilityAndCorruption(t *testing.T) {
 	d := t.TempDir()
-	v := map[string]any{"state": "waiting", "run_id": "legacy-x"}
+	v := map[string]any{"state": "waiting", "run_id": "checkpoint-x"}
 	if e := write(filepath.Join(d, "checkpoint.json"), v); e != nil {
 		t.Fatal(e)
 	}
@@ -806,10 +872,10 @@ func TestCheckpointLegacyAndCorruption(t *testing.T) {
 	d2 := t.TempDir()
 	_ = os.WriteFile(filepath.Join(d2, "checkpoint.json"), []byte("{"), 0600)
 	if _, e = checkpoint(d2); e == nil {
-		t.Fatal("corrupt legacy checkpoint silently treated as idle")
+		t.Fatal("corrupt compatibility checkpoint silently treated as idle")
 	}
 }
-func TestLegacyRunsGuard(t *testing.T) {
+func TestUnfinishedDatabaseRunsGuard(t *testing.T) {
 	d := t.TempDir()
 	db, e := sqlOpen(filepath.Join(d, "runs.sqlite3"))
 	if e != nil {
@@ -825,9 +891,9 @@ func TestLegacyRunsGuard(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
-	pending, e := legacyPending(d)
+	pending, e := unfinishedDatabaseRun(d)
 	if e != nil || !pending {
-		t.Fatalf("unfinished legacy run not detected: %v %v", pending, e)
+		t.Fatalf("unfinished database run not detected: %v %v", pending, e)
 	}
 }
 func TestParseEventsRequiresLastFinalAndChecksChildren(t *testing.T) {
@@ -853,7 +919,7 @@ func TestParseEventsRequiresLastFinalAndChecksChildren(t *testing.T) {
 	}
 }
 
-func TestLegacyDispatcherLockAndRecoveryLiveProcess(t *testing.T) {
+func TestDispatcherLockAndRecoveryLiveProcess(t *testing.T) {
 	d := t.TempDir()
 	p := filepath.Join(d, "dispatcher.lock")
 	f, e := lockFile(p)
