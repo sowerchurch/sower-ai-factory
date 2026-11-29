@@ -5,12 +5,21 @@ from sower_factory import cli
 from sower_factory.config import load, validate
 
 class RuntimeTests(unittest.TestCase):
+    def synthetic_grant(self):
+        return {'issue':'DEMO-12','authorized_account_id':'human-1','rfc':'RFC-DEMO',
+                'version':'2','scope':'Synthetic fixture only','baseline':'a'*40,
+                'refinement':'Agent derives exact files and tests within scope',
+                'allowed_paths':['apps/api-v2'],'permissions':['push','create_pr','lifecycle'],
+                'provenance':'Synthetic test operator directive',
+                'workflow_guidance':{'pr':7,'path':'projects/demo/standards/policy.md',
+                                     'revision':'b'*40,'consult':'docs_read pinned overlay'}}
+
     def test_operator_authorization_grant_is_validated_and_rejects_malformed_scope(self):
         from sower_factory import config
-        grant=json.loads((Path(__file__).parents[1]/'config/operator-authorizations.json').read_text())['operator_authorizations'][0]
+        grant=self.synthetic_grant()
         base=dict(config.DEFAULTS, enabled=True, auto_approve=True,
-                  authorized_account_ids=['70121:2f1b417c-12a7-42d9-9813-31004936a84a'],
-                  project_dir=str(Path(__file__).parents[1]), allowed_paths=['apps/api-v2'], operator_authorizations=[grant])
+                  authorized_account_ids=['human-1'], allowed_paths=['apps/api-v2'],
+                  project_dir=str(Path(__file__).parents[1]), operator_authorizations=[grant])
         config.validate(base, active=True)
         for bad in (dict(grant, baseline='HEAD'), dict(grant, permissions=['merge']),
                     dict(grant, workflow_guidance=dict(grant['workflow_guidance'], revision='HEAD')),
@@ -61,9 +70,9 @@ class RuntimeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             root=Path(d)
             behavior='r=s.split("result_file=",1)[1].split()[0].rstrip(";"); rid=s.rsplit("run_id=",1)[1].split(";",1)[0]\nd={"version":1,"run_id":rid,"outcome":"idle","task":None,"checkpoint":"none"}\nopen(r,"w").write(json.dumps(d))\nprint(json.dumps({"type":"text","part":{"type":"text","text":json.dumps(d)}}))\n'
-            grant=json.loads((Path(__file__).parents[1]/'config/operator-authorizations.json').read_text())['operator_authorizations']
+            grant=[self.synthetic_grant()]
             cfg,_,cap,state=self.setup_runtime(root,behavior,operator_authorizations=grant,
-                authorized_account_ids=['70121:2f1b417c-12a7-42d9-9813-31004936a84a'])
+                authorized_account_ids=['human-1'])
             seed={'task_key':'PROJ-7','questions':[{'id':'q-2','link':'https://jira.invalid/browse/PROJ-7?focusedCommentId=42','status':'resolved','answer_evidence':'human reply 42 accepted','last_processed_reply_id':'42'}], 'summary_comment_id':'43'}
             state.mkdir(parents=True,exist_ok=True)
             context=state/'task-context.json'; context.write_text(json.dumps(seed))
@@ -77,7 +86,7 @@ class RuntimeTests(unittest.TestCase):
             self.assertIn('unchanged\nwaiting publishes nothing',argv[-1])
             self.assertIn('Verified Companion source',argv[-1])
             self.assertIn('docs_read with its exact pr and path',argv[-1])
-            self.assertIn('52592642',argv[-1])
+            self.assertIn('RFC-DEMO',argv[-1])
             context_payload=json.loads(argv[-1].split('Configuration/context:\n',1)[1].split('\nrun_id=',1)[0])
             self.assertEqual(context_payload['saved_context'],seed)
             self.assertEqual(context_payload['operator_authorizations'],grant)
@@ -88,6 +97,21 @@ class RuntimeTests(unittest.TestCase):
             checkpoint=json.loads((state/'checkpoint.json').read_text())
             self.assertEqual(checkpoint['companion_source']['remote'],cli.ORG_REMOTE)
             self.assertEqual(checkpoint['companion_source']['documents'],list(cli.ORG_DOCS))
+
+    def test_ordinary_approved_task_workflow_has_no_grant_requirement(self):
+        self.assertIn('Process at most ONE Task of the configured project and task type',cli.PROMPT)
+        self.assertIn('status ready, ai-ready and no unresolved ai-needs-decision',cli.PROMPT)
+        self.assertIn('Verify explicit attributable',cli.PROMPT)
+        self.assertNotIn('operator_authorizations grant',cli.PROMPT)
+        self.assertIn('Without a matching grant, follow the ordinary approved Jira handoff workflow',
+                      cli.OPERATOR_GRANT_INSTRUCTION)
+
+    def test_factory_source_has_no_hardcoded_real_issue_or_operator_ids(self):
+        root=Path(__file__).parents[1]
+        for path in (root/'sower_factory').glob('*.py'):
+            content=path.read_text()
+            for identifier in ('SOW-506','10339','52592642','70121:2f1b417c'):
+                self.assertNotIn(identifier,content)
 
     def test_inline_companion_override_preserves_other_config_and_environment(self):
         source={'executable':'/isolated/companion','home':'/isolated/home','config':'/isolated/config.yaml'}

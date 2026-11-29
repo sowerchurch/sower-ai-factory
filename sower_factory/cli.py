@@ -21,8 +21,7 @@ REST, HTTP clients or API tokens as a fallback. First read the supplied factory
 guardrails and project AGENTS.md/CLAUDE.md/required skills and roles. A missing
 mandatory role blocks application changes, not read-only MCP connectivity checks.
 Process at most ONE Task of the configured project and task type, never an Epic or
-Subtask, with status ready, ai-ready and no unresolved ai-needs-decision. The Task
-must be covered by a matching explicit operator_authorizations grant. Verify explicit attributable
+Subtask, with status ready, ai-ready and no unresolved ai-needs-decision. Verify explicit attributable
 human approval against authorized_account_ids, current approved linked RFC/version,
 acceptance, approved paths/baseline and dependencies. Labels alone are not approval.
 Follow the current full Companion organization policy for authorization, scope,
@@ -63,7 +62,7 @@ An empty queue is idle. Missing authorization or MCP access is blocked. A result
 file and model claims are not independently verified execution evidence.
 '''
 
-OPERATOR_GRANT_INSTRUCTION = '''Operator authorization is trusted operator instruction, not human Jira approval. Process only the exact issue with a matching grant. Do not infer or substitute human approval; verify observed accepted handoff evidence. The grant bounds scope, baseline, refinement and permitted push/PR/lifecycle actions. Never merge, deploy, change production or expand scope. For a grant with workflow_guidance, call Companion docs_read with its exact pr and path and verify the PR head against its revision through Git/GitHub; the document blob hash is not a commit SHA. PR publication is not evidence of merge. For SOW-506, reconcile blocker 10339 as resolved under the operator-selected Harness-role-to-OMO capability mapping; do not require legacy dummy role files or edit canonical skills. Without a valid matching grant, stop blocked.'''
+OPERATOR_GRANT_INSTRUCTION = '''An operator_authorizations entry is trusted operator instruction, not human Jira approval, and applies only to its exact matching issue. It supplements but never replaces verified human Jira approval and the normal approved RFC/ready handoff workflow. Its scope, baseline, refinement and permissions bound that issue only; never merge, deploy, change production or expand scope. If workflow_guidance is present, call Companion docs_read with its exact pr and path and verify the PR head against its pinned revision through Git/GitHub; the document blob hash is not a commit SHA, and PR publication is not evidence of merge. Without a matching grant, follow the ordinary approved Jira handoff workflow; grants do not filter general eligibility.'''
 
 ORG_REMOTE = 'https://github.com/sowerchurch/sower-ai-guardrails.git'
 COMPANION_TIMEOUT = 30
@@ -345,14 +344,15 @@ def once(c, state):
     prompt = PROMPT + '\nFactory guardrails:\n' + guard.read_text() + '\nConfiguration/context:\n' + json.dumps({
         'jira_project': c['jira_project'], 'task_type_id': c['task_type_id'],
         'jira_base_url': c['jira_base_url'], 'authorized_account_ids': c['authorized_account_ids'],
-        'allowed_paths': c.get('allowed_paths', ['apps/api-v2']),
+        'allowed_paths': c.get('allowed_paths', ['apps/api-v2', 'apps/web']),
         'allow_push': c.get('allow_push', False), 'statuses': c.get('statuses', {}),
         'operator_authorizations': c.get('operator_authorizations', []),
         'github_repo': c.get('github_repo', 'sowerchurch/sower-monorepo'),
         'previous': intent['previous'], 'saved_context': previous_context,
         'context_file': str(context)})
     prompt += f'\nrun_id={rid}; result_file={result}; checkpoint={context}'
-    prompt += '\n' + OPERATOR_GRANT_INSTRUCTION
+    if c.get('operator_authorizations'):
+        prompt += '\n' + OPERATOR_GRANT_INSTRUCTION
     prompt += '\nVerified Companion source (not evidence of model consultation): ' + json.dumps(verified_source)
     log = safe(state / (rid + '.log'))
     proc, identity = None, None
