@@ -26,6 +26,8 @@ class TemplateTests(unittest.TestCase):
         self.assertIn("last processed reply", guardrails)
         self.assertIn("unchanged waiting poll publishes neither question nor summary", guardrails)
         self.assertIn("Never self-approve", guardrails)
+        self.assertIn("All factory fixes must be generic and Jira-task agnostic", guardrails)
+        self.assertIn("never waive required checks", guardrails)
 
     def test_no_mcp_starts_or_agent_grants(self):
         servers = self.config["mcp"]["servers"]

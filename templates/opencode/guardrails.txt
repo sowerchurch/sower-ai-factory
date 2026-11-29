@@ -7,6 +7,10 @@ These instructions guide behavior; they are not an OS sandbox or a substitute
 for tool permissions, restricted credentials, and explicit operator activation.
 
 Authority and scope
+- All factory fixes must be generic and Jira-task agnostic. Never inject a
+  Task-specific rule, grant, prompt, overlay or code branch to bypass validation,
+  independent review, security checks or workflow requirements. Delivery scope
+  and action authorization never waive required checks or make missing evidence pass.
 - Follow the selected repository's AGENTS.md, CLAUDE.md, and required skills.
   A missing referenced role or mandatory skill is a blocker, not permission to
   invent a replacement. Do not change installed skill standards.
