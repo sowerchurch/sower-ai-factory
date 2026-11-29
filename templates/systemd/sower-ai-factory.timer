@@ -1,0 +1,11 @@
+[Unit]
+Description=Sower AI Factory periodic run
+
+[Timer]
+OnBootSec=60
+OnUnitInactiveSec=60
+Persistent=false
+Unit=sower-ai-factory.service
+
+[Install]
+WantedBy=timers.target

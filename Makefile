@@ -1,14 +1,15 @@
 PYTHON ?= python3
 INSTALL_DIR ?=
 
-.PHONY: help install check run test runtime-check doctor factory-once factory-status factory-cancel service-install service-start service-stop service-status
+.PHONY: help install check run test runtime-check doctor factory-once factory-status factory-cancel factory-recover service-install service-start service-stop service-status
 
 help:
-	@printf '%s\n' 'make install  Install bundle and isolated Companion/guardrails (does not run Jira/OpenCode)' 'make check    Compare installed files with templates (read-only; offline)' 'make run PROJECT_DIR=...  Manually launch supervised OpenCode profile' 'make runtime-check | doctor | factory-once | factory-status | factory-cancel ISSUE_KEY=...' 'make service-install (daemon-reload only; never enables/starts)' 'make service-start (explicitly enables and starts)' 'make service-stop | service-status' 'Credentials: create $(if $(INSTALL_DIR),$(INSTALL_DIR),~/.config/sower-ai-factory)/factory/credentials.env privately; never commit it. Worktrees provide isolation, not sandboxing.' 'make test     Run unit tests'
+	@printf '%s\n' 'make install  Install bundle and isolated Companion/guardrails (does not run Jira/OpenCode)' 'make check    Compare installed files with templates (read-only; offline)' 'make run PROJECT_DIR=...  Manually launch supervised OpenCode profile' 'make runtime-check | doctor | factory-once | factory-status | factory-cancel ISSUE_KEY=... | factory-recover REASON=...' 'make service-install (daemon-reload only; never enables/starts)' 'make service-start (explicitly enables and starts TIMER)' 'make service-stop | service-status' 'Uses your existing user Atlassian MCP/OAuth configuration; no factory credentials file required. Worktrees provide isolation, not sandboxing.' 'make test     Run unit tests'
 	@printf '%s\n' 'Setup README: README.md'
 
 install:
 	$(PYTHON) scripts/install.py install $(if $(INSTALL_DIR),--destination "$(INSTALL_DIR)",)
+	$(PYTHON) scripts/service.py install --profile "$(PROFILE)"
 
 check:
 	$(PYTHON) scripts/install.py check $(if $(INSTALL_DIR),--destination "$(INSTALL_DIR)",)
@@ -32,6 +33,9 @@ factory-status:
 factory-cancel:
 	@test -n "$(ISSUE_KEY)" || { echo 'ISSUE_KEY is required' >&2; exit 2; }
 	$(RUNTIME) cancel "$(ISSUE_KEY)"
+factory-recover:
+	@test -n "$(REASON)" || { echo 'REASON is required' >&2; exit 2; }
+	$(RUNTIME) recover --reason "$(REASON)"
 service-install:
 	$(PYTHON) scripts/service.py install --profile "$(PROFILE)"
 service-start:

@@ -201,6 +201,26 @@ def run(action, source, destination, *, allow_root=False, package_source=None):
         except (ValueError, KeyError, TypeError, AttributeError) as exc:
             raise InstallError("install manifest is malformed; no files were changed") from exc
 
+    # Stale package modules are removed only when their previous managed hash
+    # (or an explicitly catalogued legacy hash) proves ownership.
+    stale = []
+    current_names = {target.relative_to(dest).as_posix() for _, target in planned}
+    package_prefix = "lib/sower_factory/"
+    stale_candidates = {name for name in LEGACY_HASHES if name.startswith(package_prefix)} | set(previous)
+    for relative in stale_candidates:
+        if package_source is None or not relative.startswith(package_prefix) or relative in current_names:
+            continue
+        basename = relative[len(package_prefix):]
+        if '/' in basename or '\\' in basename or not basename.endswith('.py') or basename in ('.py', '..py'):
+            raise InstallError('invalid managed runtime path in manifest; no files were changed')
+        target = dest / relative
+        old, mode = _existing(target)
+        if old is None:
+            continue
+        if _digest(old) != previous.get(relative) and _digest(old) not in LEGACY_HASHES.get(relative, []):
+            raise InstallError("local destination conflict: " + relative + "; no files were changed; preserve or reconcile your local edits")
+        stale.append((target, old, mode))
+
     # Snapshot all targets and prove ownership before any publication.
     changes, hashes = [], {}
     for src, target in planned:
@@ -221,10 +241,14 @@ def run(action, source, destination, *, allow_root=False, package_source=None):
             raise InstallError("local destination conflict: " + relative + "; no files were changed; preserve or reconcile your local edits")
         changes.append((target, data, old, mode))
     if action == "check":
+        if stale:
+            raise InstallError('obsolete runtime modules remain; run make install')
         return
     new_manifest = (json.dumps({"version": 1, "files": hashes}, sort_keys=True, indent=2) + "\n").encode()
     if new_manifest != manifest_bytes:
         changes.append((manifest_path, new_manifest, manifest_bytes, manifest_mode))
+    for target, old, mode in stale:
+        changes.append((target, None, old, mode))
 
     created_dirs, published = [], []
     try:
@@ -246,7 +270,10 @@ def run(action, source, destination, *, allow_root=False, package_source=None):
             current, _ = _existing(target)
             if current != old:
                 raise InstallError("destination changed during installation: " + str(target))
-            _publish(target, data, replace=old is not None)
+            if data is None:
+                target.unlink()
+            else:
+                _publish(target, data, replace=old is not None)
             published.append((target, data, old, mode))
     except Exception:
         for target, data, old, mode in reversed(published):

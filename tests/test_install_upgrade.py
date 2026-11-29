@@ -120,6 +120,52 @@ class InstallUpgradeTests(unittest.TestCase):
         self.assertEqual(target.read_bytes(), b"old managed version")
         self.assertEqual(self.manifest().read_bytes(), prior_manifest)
 
+    def test_stale_managed_package_removed_on_upgrade(self):
+        package = self.root / "package"
+        package.mkdir()
+        obsolete = package / "worker.py"
+        obsolete.write_text("old module")
+        installer.run("install", self.source, self.dest, allow_root=True, package_source=package)
+        obsolete.unlink()
+        (package / "__init__.py").write_text("# current")
+        installer.run("install", self.source, self.dest, allow_root=True, package_source=package)
+        self.assertFalse((self.dest / "lib/sower_factory/worker.py").exists())
+
+    def test_modified_stale_package_conflict_is_preflight(self):
+        package = self.root / "package"
+        package.mkdir()
+        obsolete = package / "worker.py"
+        obsolete.write_text("old module")
+        installer.run("install", self.source, self.dest, allow_root=True, package_source=package)
+        installed = self.dest / "lib/sower_factory/worker.py"
+        installed.write_text("operator edit")
+        obsolete.unlink()
+        with self.assertRaises(installer.InstallError):
+            installer.run("install", self.source, self.dest, allow_root=True, package_source=package)
+        self.assertEqual(installed.read_text(), "operator edit")
+
+    def test_retry_after_partial_publication_with_old_manifest(self):
+        self.install()
+        old_manifest = self.manifest().read_bytes()
+        self.source_file.write_bytes(b'next release')
+        # A killed installer already replaced this payload, but not its manifest.
+        (self.dest / 'opencode/guardrails.txt').write_bytes(self.source_file.read_bytes())
+        self.assertEqual(self.manifest().read_bytes(), old_manifest)
+        self.install()
+        installer.run('check', self.source, self.dest, allow_root=True)
+        self.assertNotEqual(self.manifest().read_bytes(), old_manifest)
+
+    def test_stale_manifest_cannot_escape_package_directory(self):
+        self.install()
+        package = self.root / 'package'
+        package.mkdir()
+        (package / '__init__.py').write_text('# current')
+        value = json.loads(self.manifest().read_text())
+        value['files']['lib/sower_factory/../../../outside.py'] = '0' * 64
+        self.manifest().write_text(json.dumps(value))
+        with self.assertRaises(installer.InstallError):
+            installer.run('install', self.source, self.dest, allow_root=True, package_source=package)
+
 
 if __name__ == "__main__":
     unittest.main()

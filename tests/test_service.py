@@ -15,9 +15,11 @@ class ServiceTests(unittest.TestCase):
     def test_unit_escaping_and_policy(self):
         text = service.render_unit("/tmp/a b%", python="/usr/bin/python3", home="/home/u")
         self.assertIn('WorkingDirectory=/tmp/a\\x20b%%/lib', text)
-        self.assertIn('ExecStart="/usr/bin/python3" -m sower_factory --config "/tmp/a b%%/factory/runtime.json" serve', text)
-        for token in ("Type=simple", "UMask=0077", "Restart=on-failure", "RestartSec=15", "KillMode=control-group", "TimeoutStopSec=30", "StartLimitBurst=3"):
+        self.assertIn('ExecStart="/usr/bin/python3" -m sower_factory --config "/tmp/a b%%/factory/runtime.json" once', text)
+        for token in ("Type=oneshot", "UMask=0077", "KillMode=control-group", "TimeoutStartSec=infinity", "TimeoutStopSec=30"):
             self.assertIn(token, text)
+        self.assertIn("/home/u/.opencode/bin", text)
+        self.assertIn('Environment="XDG_CONFIG_HOME=', text)
         self.assertNotIn("sudo", text)
         self.assertIn('Environment="PYTHONPATH=/tmp/a b%%/lib"', text)
         analyzer = shutil.which("systemd-analyze")
@@ -43,11 +45,31 @@ class ServiceTests(unittest.TestCase):
                 service.manage("install", root / "profile", environ=env, run=lambda *a, **k: None, geteuid=lambda: 1000)
             self.assertEqual(path.read_text(), "operator unit")
 
+    def test_marker_unit_is_not_ownership_proof(self):
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t); env = {"XDG_CONFIG_HOME": str(root / "config")}
+            unit = root / "config/systemd/user/sower-ai-factory.service"
+            unit.parent.mkdir(parents=True)
+            unit.write_text(service.legacy_render_unit(root / "profile") + "\nExecStartPre=/tmp/evil\n")
+            with self.assertRaises(service.ServiceError):
+                service.manage("install", root / "profile", environ=env,
+                               run=lambda *a, **kw: None, geteuid=lambda: 1000)
+
+    def test_status_attempts_both_units_when_first_inactive(self):
+        calls = []
+        def run(cmd, **kwargs):
+            calls.append(cmd)
+            return subprocess.CompletedProcess(cmd, 3)
+        with tempfile.TemporaryDirectory() as t:
+            service.manage("status", t, environ={"PATH": "/bin"}, run=run, geteuid=lambda: 1000)
+        self.assertEqual([c[-1] for c in calls], ["sower-ai-factory.timer", "sower-ai-factory.service"])
+
     def test_explicit_start_only(self):
         calls = []
         with tempfile.TemporaryDirectory() as t:
             service.manage("start", t, environ={"PATH":"/bin"}, run=lambda cmd, **kw: calls.append(cmd), geteuid=lambda: 1000)
-        self.assertTrue(any("enable" in c for c in calls))
+        self.assertIn("sower-ai-factory.timer", calls[0])
+        self.assertIn("--now", calls[0])
 
 
 if __name__ == "__main__": unittest.main()

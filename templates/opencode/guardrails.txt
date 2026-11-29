@@ -76,8 +76,10 @@ Interruption and recovery
   branch/worktree/diff, pending decisions, known PR/comments and saved evidence.
   Session existence alone is not proof that an agent is running.
 - Never duplicate a worker, PR, comment or question after an uncertain outcome.
-  The local runner persists claims and publication intents. Unresolved external
-  outcomes still require reconciliation; persistence is not exactly-once delivery.
+  Save task identity, checkpoints and publication intents before side effects.
+  The local launcher locks each invocation and records its checkpoint, but Jira
+  authorization and external reconciliation are agent responsibilities via MCP.
+  Persistence is not exactly-once delivery or a substitute for checking Jira.
 - Confirmed active worker: monitor it. Uncertain interrupted implementation or
   validation: preserve artifacts and request human recovery approval. Missing or
   conflicted worktrees and inconsistent run mappings require investigation.
