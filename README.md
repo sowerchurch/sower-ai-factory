@@ -42,7 +42,7 @@ This is **configuration lookup separation, not a security sandbox**. Project, an
 | --- | --- | --- |
 | **Atlassian** | Jira Epics and Tasks, blocking questions and execution summaries; Confluence RFCs and requirements. | Core coordination integration, granted to the orchestrator. |
 | **GitHub** | Repository inspection, pull requests, code reviews and CI results. | Enable when repository/PR work requires it. |
-| **Companion** | Shared project documentation, architecture decisions, standards and implementation guidance. | Enable for shared-documentation and guidance workflows. |
+| **[Companion](https://repocompanion.com/)** | Shared project documentation, architecture decisions, standards and implementation guidance. | Enable for shared-documentation and guidance workflows. |
 | **Supabase** | Inspect database schema, logs and advisories; support explicitly approved database work. | Optional, task-specific access; prefer local development. |
 | **Better Stack** | Investigate logs, metrics, traces, errors, monitors and incidents. | Optional, for observability and incident investigation. |
 
