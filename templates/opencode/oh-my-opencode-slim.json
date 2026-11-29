@@ -1,0 +1,41 @@
+{
+  "$schema": "https://unpkg.com/oh-my-opencode-slim@3.0.6/oh-my-opencode-slim.schema.json",
+  "preset": "openai",
+  "disabled_agents": ["observer", "council"],
+  "disabled_mcps": ["context7", "gh_grep"],
+  "autoUpdate": false,
+  "presets": {
+    "openai": {
+      "orchestrator": {
+        "model": "openai/gpt-6.1-sol",
+        "variant": "medium",
+        "skills": ["*"],
+        "mcps": []
+      },
+      "oracle": {
+        "model": "openai/gpt-6.1-terra",
+        "variant": "high",
+        "skills": [],
+        "mcps": []
+      },
+      "explorer": {
+        "model": "openai/gpt-6.1-terra",
+        "variant": "medium",
+        "skills": [],
+        "mcps": []
+      },
+      "designer": {
+        "model": "openai/gpt-6-luna",
+        "variant": "medium",
+        "skills": [],
+        "mcps": []
+      },
+      "fixer": {
+        "model": "openai/gpt-6-luna",
+        "variant": "medium",
+        "skills": [],
+        "mcps": []
+      }
+    }
+  }
+}

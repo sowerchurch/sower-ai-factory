@@ -1,0 +1,58 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "default_agent": "orchestrator",
+  "plugins": ["oh-my-opencode-slim@3.0.6"],
+  "instructions": ["{env:SOWER_FACTORY_GUARDRAILS}"],
+  "permissions": [
+    {"action": "*", "resource": "*", "effect": "ask"},
+    {"action": "read", "resource": "*", "effect": "allow"},
+    {"action": "glob", "resource": "*", "effect": "allow"},
+    {"action": "skill", "resource": "*", "effect": "allow"},
+    {"action": "question", "resource": "*", "effect": "allow"},
+    {"action": "subagent", "resource": "*", "effect": "allow"},
+    {"action": "shell", "resource": "*", "effect": "ask"},
+    {"action": "edit", "resource": "*", "effect": "ask"},
+    {"action": "external_directory", "resource": "*", "effect": "ask"},
+    {"action": "read", "resource": "*.env", "effect": "deny"},
+    {"action": "read", "resource": "*.env.*", "effect": "deny"},
+    {"action": "read", "resource": "*.pem", "effect": "deny"},
+    {"action": "read", "resource": "*.key", "effect": "deny"},
+    {"action": "generate_image", "resource": "*", "effect": "deny"},
+    {"action": "betterstack_*", "resource": "*", "effect": "deny"},
+    {"action": "supabase_*", "resource": "*", "effect": "deny"},
+    {"action": "github_*", "resource": "*", "effect": "deny"}
+  ],
+  "policies": [
+    {"action": "tool.use", "resource": "shell:sudo *", "effect": "deny"},
+    {"action": "tool.use", "resource": "shell:git push *", "effect": "deny"}
+  ],
+  "mcp": {
+    "servers": {
+      "atlassian": {
+        "type": "remote",
+        "url": "https://mcp.atlassian.com/v2/mcp",
+        "enabled": false
+      },
+      "github": {
+        "type": "remote",
+        "url": "https://api.githubcopilot.com/mcp/",
+        "enabled": false
+      },
+      "supabase": {
+        "type": "remote",
+        "url": "https://mcp.supabase.com/mcp",
+        "enabled": false
+      },
+      "betterstack": {
+        "type": "remote",
+        "url": "https://example.invalid/replace-with-your-betterstack-mcp-url",
+        "enabled": false
+      },
+      "companion": {
+        "type": "local",
+        "command": ["companion", "mcp"],
+        "enabled": false
+      }
+    }
+  }
+}
