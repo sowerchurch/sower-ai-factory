@@ -320,6 +320,142 @@ print(json.dumps(EVENT))
             self.assertEqual(cli.main(['--config',str(cfg),'cancel','SOW-1']),0)
             self.assertFalse((state/'cancel-request.json').exists())
 
+    def test_cancel_request_is_bound_to_observed_run_and_reconciled_when_stale(self):
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d)
+            behavior='rid=s.rsplit("run_id=",1)[1].split(";",1)[0]\nd={"version":1,"run_id":rid,"outcome":"idle","task":None,"checkpoint":"ok"}\nprint(json.dumps({"type":"text","part":{"type":"text","text":json.dumps(d)}}))\n'
+            cfg,_,_,state=self.setup_runtime(root,behavior)
+            state.mkdir(); cp=state/'checkpoint.json'
+            cp.write_text(json.dumps({'state':'running','run_id':'old-run'}))
+            original_save=cli.save
+            def interleaved_save(path, data):
+                if Path(path).name == 'cancel-request-old-run.json':
+                    completed={'state':'idle','run_id':'old-run','result':{'task':'SOW-1'}}
+                    cli.Checkpoints(state).save(completed)
+                    original_save(cp, completed)
+                original_save(path,data)
+            with mock.patch.object(cli,'save',side_effect=interleaved_save):
+                self.assertEqual(cli.main(['--config',str(cfg),'cancel','SOW-1']),0)
+            self.assertEqual(json.loads((state/'cancel-request-old-run.json').read_text())['run_id'],'old-run')
+            # Completion won the race; stale cancellation is reconciled without recovery.
+            self.assertEqual(cli.main(['--config',str(cfg),'once']),0)
+            self.assertNotEqual(json.loads(cp.read_text())['run_id'],'old-run')
+            self.assertFalse((state/'cancel-request-old-run.json').exists())
+
+    def test_current_run_cancel_is_tagged_and_issue_mismatch_rejected(self):
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d); cfg,_,_,state=self.setup_runtime(root,'')
+            state.mkdir(); (state/'checkpoint.json').write_text(json.dumps(
+                {'state':'running','run_id':'active-run','result':{'task':'SOW-2'}}))
+            self.assertEqual(cli.main(['--config',str(cfg),'cancel','SOW-1']),2)
+            self.assertFalse((state/'cancel-request-active-run.json').exists())
+            self.assertEqual(cli.main(['--config',str(cfg),'cancel','SOW-2']),0)
+            self.assertEqual(json.loads((state/'cancel-request-active-run.json').read_text())['run_id'],'active-run')
+
+    def test_per_run_cancellation_survives_delayed_old_request_and_reconcile(self):
+        with tempfile.TemporaryDirectory() as d:
+            state=Path(d)
+            cli.save(cli.cancel_path(state,'run-B'),{'run_id':'run-B','issue':'SOW-2'})
+            # Late writer from A has its own file; reconciling A cannot unlink B.
+            cli.save(cli.cancel_path(state,'run-A'),{'run_id':'run-A','issue':'SOW-1'})
+            cli.reconcile_cancel(state,{'state':'idle','run_id':'run-A'})
+            self.assertTrue(cli.cancel_path(state,'run-B').exists())
+            self.assertTrue(cli.cancellation_pending(state,'run-B'))
+
+    def test_legacy_unbound_cancel_is_reconciled_safely(self):
+        with tempfile.TemporaryDirectory() as d:
+            state=Path(d); legacy=state/'cancel-request.json'
+            cli.save(legacy,{'issue':'SOW-1','requested':1})
+            self.assertTrue(cli.cancellation_pending(state,'run-A'))
+            cli.reconcile_cancel(state,{'state':'idle','run_id':'run-A'})
+            self.assertFalse(legacy.exists())
+
+    def test_recover_legacy_checkpoint_without_run_id(self):
+        with tempfile.TemporaryDirectory() as d:
+            cfg,_,_,state=self.setup_runtime(Path(d),'')
+            state.mkdir()
+            cli.save(state/'checkpoint.json',{'state':'recovery_required'})
+            self.assertEqual(cli.main(['--config',str(cfg),'recover','--reason','worker and artifacts investigated']),0)
+            self.assertEqual(cli.read(state/'checkpoint.json')['state'],'recovered')
+
+    def test_terminate_kills_surviving_group_child_when_leader_exits(self):
+        read_fd,write_fd=os.pipe()
+        script = ('import os,signal,time,sys\n'
+                  'if os.fork()==0:\n signal.signal(signal.SIGTERM,signal.SIG_IGN); os.write(int(sys.argv[1]),b"R"); time.sleep(30); os._exit(0)\n'
+                  'signal.signal(signal.SIGTERM,lambda *_: os._exit(0))\n'
+                  'print("ready",flush=True); time.sleep(30)\n')
+        proc=subprocess.Popen([os.sys.executable,'-c',script,str(write_fd)],start_new_session=True,
+                              stdout=subprocess.PIPE,text=True,pass_fds=(write_fd,))
+        os.close(write_fd)
+        try:
+            self.assertEqual(os.read(read_fd,1),b'R')
+            identity=cli.process(proc.pid)
+            cli.terminate(proc,identity)
+            deadline=time.monotonic()+2
+            while not cli.quiescent(identity) and time.monotonic()<deadline:
+                time.sleep(.02)
+            self.assertTrue(cli.quiescent(identity))
+        finally:
+            if 'identity' in locals():
+                if cli.group_members(identity):
+                    os.killpg(identity['group'],cli.signal.SIGKILL)
+                if proc.poll() is None: cli.terminate(proc,identity)
+            if proc.stdout: proc.stdout.close()
+            os.close(read_fd)
+
+    def test_terminate_kills_child_after_leader_already_exited(self):
+        read_fd,write_fd=os.pipe()
+        script=('import os,signal,time,sys\n'
+                'if os.fork()==0:\n signal.signal(signal.SIGTERM,signal.SIG_IGN); os.write(int(sys.argv[1]),b"R"); time.sleep(30); os._exit(0)\n'
+                'os._exit(0)\n')
+        proc=subprocess.Popen([os.sys.executable,'-c',script,str(write_fd)],start_new_session=True,pass_fds=(write_fd,))
+        os.close(write_fd)
+        identity=None
+        try:
+            self.assertEqual(os.read(read_fd,1),b'R')
+            identity=cli.process(proc.pid)
+            proc.wait(timeout=2)
+            cli.terminate(proc,identity)
+            deadline=time.monotonic()+2
+            while not cli.quiescent(identity) and time.monotonic()<deadline: time.sleep(.02)
+            self.assertTrue(cli.quiescent(identity))
+        finally:
+            if identity and cli.group_members(identity): os.killpg(identity['group'],cli.signal.SIGKILL)
+            os.close(read_fd)
+
+    def test_terminate_tolerates_group_vanishing_between_scan_and_signal(self):
+        identity={'pid':12345,'start':'start','group':22,'session':22,'boot':'boot'}
+        member=dict(identity,state='S')
+        class FakeProc:
+            pid=12345
+            returncode=0
+            def wait(self,timeout=None): return 0
+            def poll(self): return 0
+        with mock.patch.object(cli,'process',return_value=identity), \
+             mock.patch.object(cli,'group_members',side_effect=[[member],[],[]]), \
+             mock.patch.object(cli.os,'killpg',side_effect=ProcessLookupError):
+            cli.terminate(FakeProc(),identity)
+
+    def test_cleanup_exception_still_records_recovery_checkpoint(self):
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d); cfg,_,_,state=self.setup_runtime(root,'pass\n')
+            with mock.patch.object(cli,'terminate',side_effect=OSError('injected cleanup failure')):
+                self.assertEqual(cli.main(['--config',str(cfg),'once']),2)
+            checkpoint=json.loads((state/'checkpoint.json').read_text())
+            self.assertEqual(checkpoint['state'],'recovery_required')
+            self.assertIn('process cleanup uncertain',checkpoint['reason'])
+
+    def test_terminate_does_not_signal_unverified_group_or_identity(self):
+        class FakeProc:
+            pid=12345
+            def wait(self,timeout=None): return 0
+        current={'pid':12345,'start':'expected','group':10,'session':10,'boot':'boot'}
+        for key,wrong in (('start','other'),('group',11),('session',11),('boot','other')):
+            with self.subTest(key=key), mock.patch.object(cli,'process',return_value=current), \
+                 mock.patch.object(cli,'group_members',return_value=[current]), mock.patch.object(cli.os,'killpg') as kill:
+                cli.terminate(FakeProc(),dict(current,**{key:wrong}))
+                kill.assert_not_called()
+
     def test_legacy_pending_publication_blocks_new_dispatch(self):
         import sqlite3
         with tempfile.TemporaryDirectory() as d:
