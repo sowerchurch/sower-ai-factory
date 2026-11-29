@@ -330,7 +330,9 @@ print(json.dumps(EVENT))
             original_save=cli.save
             def interleaved_save(path, data):
                 if Path(path).name == 'cancel-request-old-run.json':
-                    original_save(cp, {'state':'idle','run_id':'old-run','result':{'task':'SOW-1'}})
+                    completed={'state':'idle','run_id':'old-run','result':{'task':'SOW-1'}}
+                    cli.Checkpoints(state).save(completed)
+                    original_save(cp, completed)
                 original_save(path,data)
             with mock.patch.object(cli,'save',side_effect=interleaved_save):
                 self.assertEqual(cli.main(['--config',str(cfg),'cancel','SOW-1']),0)

@@ -16,6 +16,7 @@ import time
 import uuid
 
 from . import config
+from .state import Checkpoints
 
 PROMPT = '''Use the existing user's Atlassian MCP for Jira and Confluence. Never use
 REST, HTTP clients or API tokens as a fallback. First read the supplied factory
@@ -181,6 +182,24 @@ def save(path, data):
     finally:
         if os.path.exists(name):
             os.unlink(name)
+
+
+def read_checkpoint(state):
+    store = Checkpoints(state)
+    current = store.latest()
+    if current:
+        return current
+    legacy = read(state / 'checkpoint.json')
+    if legacy:
+        current = store.save(legacy)
+        save(state / 'checkpoint.json', current)
+    return current
+
+
+def save_checkpoint(state, data):
+    data = Checkpoints(state).save(data)
+    save(state / 'checkpoint.json', data)
+    return data
 
 
 def event_stream(path):
@@ -376,7 +395,7 @@ def legacy_pending(state):
 
 def once(c, state):
     cp = state / 'checkpoint.json'
-    old = read(cp)
+    old = read_checkpoint(state)
     if old.get('state') in ('running', 'recovery_required'):
         raise ValueError('interrupted run requires human investigation and recover')
     config.validate(c, active=True)
@@ -394,7 +413,7 @@ def once(c, state):
               'companion_source': verified_source}
     # Retain only the prior result/context, not an unbounded nested invocation history.
     intent['previous'] = {k: old[k] for k in ('state', 'result', 'recovery_reason') if k in old}
-    save(cp, intent)
+    save_checkpoint(state, intent)
     guard = Path(c['profile_dir']) / 'opencode/guardrails.txt'
     prompt = PROMPT + '\nFactory guardrails:\n' + guard.read_text() + '\nConfiguration/context:\n' + json.dumps({
         'jira_project': c['jira_project'], 'task_type_id': c['task_type_id'],
@@ -425,7 +444,7 @@ def once(c, state):
                                     env=env, start_new_session=True, stdout=output, stderr=subprocess.STDOUT)
             identity = process(proc.pid)
             intent.update(pid=proc.pid, identity=identity)
-            save(cp, intent)
+            save_checkpoint(state, intent)
             deadline = time.monotonic() + c['max_runtime_seconds']
             while proc.poll() is None:
                 if stopped[0] or cancellation_pending(state, rid):
@@ -470,7 +489,7 @@ def once(c, state):
         if file_data is None:
             save(result, data)
         # The context written before side effects remains separate and is never discarded.
-        save(cp, {'state': data['outcome'], 'run_id': rid, 'result': data,
+        save_checkpoint(state, {'state': data['outcome'], 'run_id': rid, 'result': data,
                   'identity': identity, 'child_sessions': children,
                   'companion_source': verified_source})
         print(json.dumps(data))
@@ -489,7 +508,7 @@ def once(c, state):
         intent['companion_source'] = verified_source
         if children:
             intent['child_sessions'] = children
-        save(cp, intent)
+        save_checkpoint(state, intent)
         raise
     finally:
         for sig, handler in handlers.items():
@@ -521,10 +540,10 @@ def main(argv=None):
             print(json.dumps({'checks': findings, 'mcp_authentication': 'unverified; uses existing user configuration'}, indent=2))
             return 0 if all(findings.values()) else 2
         if args.command == 'status':
-            print(json.dumps(read(cp) or {'state': 'idle'}))
+            print(json.dumps(read_checkpoint(state) or {'state': 'idle'}))
             return 0
         if args.command == 'cancel':
-            current = read(cp)
+            current = read_checkpoint(state)
             if current.get('state') not in ('running', 'recovery_required'):
                 print('No running invocation to cancel; no request created.')
                 return 0
@@ -535,11 +554,11 @@ def main(argv=None):
             print('Cancellation requested; artifacts preserved. Investigate remote/detached operations.')
             return 0
         with locked(state):
-            reconcile_cancel(state, read(cp))
+            reconcile_cancel(state, read_checkpoint(state))
             if args.command == 'recover':
                 if not args.reason or not args.reason.strip():
                     raise ValueError('recover requires --reason after human investigation')
-                old = read(cp)
+                old = read_checkpoint(state)
                 if old.get('state') not in ('running', 'recovery_required'):
                     raise ValueError('no interrupted checkpoint to recover')
                 if old.get('identity') and not quiescent(old['identity']):
@@ -548,7 +567,7 @@ def main(argv=None):
                     raise ValueError('unverified recorded PID still exists; inspect before recovery')
                 # Missing identity is the spawn crash window: --reason records human reconciliation.
                 old.update(state='recovered', recovery_reason=args.reason)
-                save(cp, old)
+                save_checkpoint(state, old)
                 if old.get('run_id') is not None:
                     request = cancel_path(state, old['run_id'])
                     if request.exists():
