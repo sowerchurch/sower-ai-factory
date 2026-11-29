@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Safely install or compare the portable factory bundle and isolated Companion."""
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -27,6 +28,8 @@ def _validate_runtime_config(path):
 GUARDRAILS_URL = "https://github.com/sowerchurch/sower-ai-guardrails.git"
 COMPANION_URL = GUARDRAILS_URL
 COMPANION_VERSION = "v0.2.0"
+MANIFEST_NAME = ".install-manifest.json"
+LEGACY_HASHES = json.loads(Path(__file__).with_name("legacy-install-hashes.json").read_text())
 
 
 def bootstrap(destination, factory_root, *, which=shutil.which, run=subprocess.run,
@@ -136,6 +139,36 @@ def _destination(destination):
     return Path(destination).expanduser()
 
 
+def _digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def _existing(path):
+    _reject_symlink_components(path)
+    if not path.exists():
+        return None, None
+    if not stat.S_ISREG(path.lstat().st_mode):
+        raise InstallError("destination contains a non-regular file: " + str(path))
+    return path.read_bytes(), stat.S_IMODE(path.stat().st_mode)
+
+
+def _publish(path, data, *, replace=False, mode=0o600):
+    fd, temp_name = tempfile.mkstemp(prefix=".sower-install-", dir=path.parent)
+    try:
+        os.fchmod(fd, mode)
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        if replace:
+            os.replace(temp_name, path)
+        else:
+            os.link(temp_name, path)
+    finally:
+        if os.path.exists(temp_name):
+            os.unlink(temp_name)
+
+
 def run(action, source, destination, *, allow_root=False, package_source=None):
     if action == "install" and os.geteuid() == 0 and not allow_root:
         raise InstallError("refusing to install as root; run as the intended user")
@@ -154,28 +187,49 @@ def run(action, source, destination, *, allow_root=False, package_source=None):
         if not any(target.parent.name == "sower_factory" for _, target in planned):
             raise InstallError("runtime package contains no Python files")
 
-    # Validate every target before making any filesystem changes.
-    for src, target in planned:
-        _reject_symlink_components(target)
-        if target.exists():
-            if not stat.S_ISREG(target.lstat().st_mode):
-                raise InstallError("destination contains a non-regular file")
-            if target in mutable:
-                _validate_runtime_config(target)
-            elif src.read_bytes() != target.read_bytes():
-                raise InstallError("destination conflict; no files were changed")
-        elif action == "check":
-            raise InstallError("bundle is not installed or is incomplete; run make install")
+    manifest_path = dest / MANIFEST_NAME
+    manifest_bytes, manifest_mode = _existing(manifest_path)
+    previous = {}
+    if manifest_bytes is not None:
+        try:
+            manifest = json.loads(manifest_bytes)
+            previous = manifest["files"]
+            if manifest.get("version") != 1 or not isinstance(previous, dict) or any(
+                    not isinstance(k, str) or not isinstance(v, str) or len(v) != 64 or
+                    any(c not in "0123456789abcdef" for c in v) for k, v in previous.items()):
+                raise ValueError("invalid manifest schema")
+        except (ValueError, KeyError, TypeError, AttributeError) as exc:
+            raise InstallError("install manifest is malformed; no files were changed") from exc
 
+    # Snapshot all targets and prove ownership before any publication.
+    changes, hashes = [], {}
+    for src, target in planned:
+        data = src.read_bytes()
+        old, mode = _existing(target)
+        relative = target.relative_to(dest).as_posix()
+        if target in mutable and old is not None:
+            _validate_runtime_config(target)
+            continue
+        if target not in mutable:
+            hashes[relative] = _digest(data)
+        if old == data:
+            continue
+        if action == "check":
+            raise InstallError("installed file is missing or differs: " + relative + "; run make install")
+        if old is not None and _digest(old) not in (
+                [previous.get(relative)] + LEGACY_HASHES.get(relative, [])):
+            raise InstallError("local destination conflict: " + relative + "; no files were changed; preserve or reconcile your local edits")
+        changes.append((target, data, old, mode))
     if action == "check":
         return
-
-    # Existing mutable runtime configuration is validated, never compared or replaced.
+    new_manifest = (json.dumps({"version": 1, "files": hashes}, sort_keys=True, indent=2) + "\n").encode()
+    if new_manifest != manifest_bytes:
+        changes.append((manifest_path, new_manifest, manifest_bytes, manifest_mode))
 
     created_dirs, published = [], []
     try:
         needed = {dest}
-        for _, target in planned:
+        for target, _, _, _ in changes:
             parent = target.parent
             while parent != parent.parent and not parent.exists():
                 needed.add(parent)
@@ -188,36 +242,22 @@ def run(action, source, destination, *, allow_root=False, package_source=None):
                 if directory.is_symlink() or not directory.is_dir():
                     raise InstallError("destination path is not a directory")
 
-        for src, target in planned:
-            _reject_symlink_components(target)
-            if target.exists():
-                if not stat.S_ISREG(target.lstat().st_mode):
-                    raise InstallError("destination conflict; no files were changed")
-                if target in mutable:
-                    _validate_runtime_config(target)
-                elif src.read_bytes() != target.read_bytes():
-                    raise InstallError("destination conflict; no files were changed")
-                continue
-            if target in mutable:
-                # validated below when installed; existing operator config is immutable to installer
-                pass
-            fd, temp_name = tempfile.mkstemp(prefix=".sower-install-", dir=target.parent)
-            try:
-                os.fchmod(fd, 0o600)
-                with os.fdopen(fd, "wb") as stream:
-                    stream.write(src.read_bytes())
-                # Hard-link publication is atomic and refuses to replace a competing file.
-                os.link(temp_name, target)
-                published.append(target)
-            finally:
-                try:
-                    os.unlink(temp_name)
-                except FileNotFoundError:
-                    pass
+        for target, data, old, mode in changes:
+            current, _ = _existing(target)
+            if current != old:
+                raise InstallError("destination changed during installation: " + str(target))
+            _publish(target, data, replace=old is not None)
+            published.append((target, data, old, mode))
     except Exception:
-        for path in reversed(published):
+        for target, data, old, mode in reversed(published):
             try:
-                path.unlink()
+                current, _ = _existing(target)
+                if current != data:
+                    continue  # Do not overwrite a competing user edit during rollback.
+                if old is None:
+                    target.unlink()
+                else:
+                    _publish(target, old, replace=True, mode=mode)
             except OSError:
                 pass
         for path in reversed(created_dirs):

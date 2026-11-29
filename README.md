@@ -15,7 +15,7 @@ make check
 
 Run as your normal user, never with sudo. Installation defaults to `${XDG_CONFIG_HOME:-$HOME/.config}/sower-ai-factory`. Override it with `make install INSTALL_DIR=/absolute/private/path`.
 
-Configuration files are created privately. Existing identical files are preserved; conflicting files cause failure without replacement. Installation does not edit your live OpenCode profile or start services. It uses your existing Git credentials; it does not set up authentication.
+Configuration files are created privately. Re-running `make install` upgrades unchanged factory-managed files from earlier releases and preserves identical files. Locally modified managed files are named as conflicts and left untouched; the editable runtime configuration is always preserved. Installation does not edit your personal OpenCode profile or start services. It uses your existing Git credentials; it does not set up authentication.
 
 ### Guardrails and Companion
 
@@ -78,7 +78,7 @@ For Jira/RFC work:
 
 MCP calls still require approval by default. The factory launcher supplies the Companion executable and isolated home/configuration paths to its MCP definition. Companion remains disabled until deliberately enabled in the installed profile; installing it does not connect the MCP or grant any agent access. Use `make run` so those paths are available, rather than attaching to your personal store. Better Stack has an intentionally invalid placeholder URL; replace it with an independently obtained endpoint before enabling it. Supabase has no copied project query. GitHub, Supabase and Better Stack permissions remain denied until explicitly reviewed; enabling a server alone does not grant access. Do not enable production access for routine coding.
 
-`make check` compares managed installed files against the shipped versions. The runtime JSON configuration is operator-editable and preserved. Deliberate OpenCode configuration changes appear as drift, and the installer refuses to overwrite them. Compare and update manually; there is no force flag.
+`make check` compares managed installed files against the shipped versions. The runtime JSON configuration is operator-editable and preserved. The installer records managed-file hashes in a private `.install-manifest.json`; known older factory releases are also recognized for the first upgrade. Deliberate OpenCode configuration changes appear as drift and are never silently overwritten. Resolve the named local conflict manually; there is no force flag.
 
 ## Local runner configuration
 
@@ -119,7 +119,7 @@ journalctl --user -u sower-ai-factory.service -n 50
 make service-stop      # Explicitly disables and stops it
 ```
 
-Apply the same `INSTALL_DIR=/absolute/path` override to every command if you used one at installation. Updating this repository does not update already-installed code. The installer deliberately refuses differing managed files: compare and update them manually, or use a new `INSTALL_DIR` for a side-by-side installation. Never point two installations at the same Jira queue simultaneously.
+Apply the same `INSTALL_DIR=/absolute/path` override to every command if you used one at installation. After pulling a release, rerun `make install` to upgrade unchanged managed files, then `make check`. User-modified managed files require manual conflict resolution; alternatively use a new `INSTALL_DIR` for a side-by-side installation. Credentials, runtime settings, Companion state and run/worktree data are not replaced. Never point two installations at the same Jira queue simultaneously.
 
 To request cancellation without deleting the worktree:
 
