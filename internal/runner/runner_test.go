@@ -595,9 +595,9 @@ func TestRunTimeoutAndCancellationHelper(t *testing.T) {
 
 func TestSpawnIdentityFailureReapsAndRecordsPid(t *testing.T) {
 	c, _ := runtimeFixture(t, "sleep")
-	original := processInspector
-	processInspector = func(int) (identity, error) { return identity{}, errors.New("injected identity uncertainty") }
-	defer func() { processInspector = original }()
+	original := spawnedProcessInspector
+	spawnedProcessInspector = func(int) (identity, error) { return identity{}, errors.New("injected identity uncertainty") }
+	defer func() { spawnedProcessInspector = original }()
 	if e := Run(context.Background(), c, io.Discard); e == nil {
 		t.Fatal("identity failure accepted")
 	}
@@ -633,7 +633,13 @@ func TestUnknownProcessGroupScanNeverAuthorizesSignal(t *testing.T) {
 }
 
 func TestOldBootIsQuiescentWithoutSignalingCurrentPID(t *testing.T) {
-	current, e := inspect(os.Getpid())
+	cmd := exec.Command("sleep", "5")
+	setProcessGroup(cmd)
+	if e := cmd.Start(); e != nil {
+		t.Fatal(e)
+	}
+	defer func() { _ = cmd.Process.Kill(); _ = cmd.Wait() }()
+	current, e := inspect(cmd.Process.Pid)
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -662,8 +668,8 @@ func TestOldBootIsQuiescentWithoutSignalingCurrentPID(t *testing.T) {
 	if e = Recover(config.Config{StateDir: d}, "run:old-run", "reconciled after reboot"); e != nil {
 		t.Fatalf("recovery after reboot refused: %v", e)
 	}
-	if !pidAlive(os.Getpid()) {
-		t.Fatal("current process was signaled")
+	if !pidAlive(cmd.Process.Pid) {
+		t.Fatal("isolated fixture process was signaled")
 	}
 }
 
@@ -749,6 +755,7 @@ func TestLegacyDispatcherLockAndRecoveryLiveProcess(t *testing.T) {
 	unlockFile(f)
 	// A helper process gives recovery a live PID which must never be signalled.
 	cmd := exec.Command("sleep", "5")
+	setProcessGroup(cmd)
 	if e = cmd.Start(); e != nil {
 		t.Fatal(e)
 	}

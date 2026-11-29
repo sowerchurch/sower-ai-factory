@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -44,10 +45,18 @@ func TestMigrationPreflight(t *testing.T) {
 	profile := filepath.Join(home, "new-profile")
 	t.Setenv("HOME", home)
 	t.Setenv("XDG_CONFIG_HOME", "")
-	var out, stderr bytes.Buffer
-	err := Execute([]string{"install", "--profile", profile}, &out, &stderr)
+	err := migrationPreflight("linux", "", home)
 	if err == nil || !strings.Contains(err.Error(), "systemctl --user daemon-reload") {
 		t.Fatalf("expected actionable block, got %v", err)
+	}
+	// Exercise native dispatch only where installation must stop at the guard;
+	// Darwin intentionally bypasses it and would otherwise invoke Companion.
+	if runtime.GOOS == "linux" {
+		var out, stderr bytes.Buffer
+		err = Execute([]string{string(CommandInstall), "--profile", profile}, &out, &stderr)
+		if err == nil || !strings.Contains(err.Error(), "systemctl --user daemon-reload") {
+			t.Fatalf("install did not enforce migration guard: %v", err)
+		}
 	}
 	if _, e := os.Stat(profile); !os.IsNotExist(e) {
 		t.Fatalf("preflight mutated profile: %v", e)

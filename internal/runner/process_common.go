@@ -15,6 +15,6 @@ type identity struct {
 
 func setProcessGroup(cmd *exec.Cmd) { cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true} }
 
-var processInspector = inspect
+var spawnedProcessInspector = inspectSpawn
 var processGroupScan = scanGroup
 var signalProcessGroup = func(group int, sig syscall.Signal) error { return syscall.Kill(-group, sig) }

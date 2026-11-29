@@ -311,7 +311,7 @@ func Run(ctx context.Context, c config.Config, out io.Writer) error {
 		if se := saveCheckpoint(dir, intent); se != nil {
 			e = se
 		}
-		id, ie := processInspector(cmd.Process.Pid)
+		id, ie := spawnedProcessInspector(cmd.Process.Pid)
 		if ie == nil {
 			intent["identity"] = map[string]any{"pid": id.PID, "group": id.Group, "session": id.Session, "start": id.Start, "boot": id.Boot}
 			intent["launch_stage"] = "identity_recorded"

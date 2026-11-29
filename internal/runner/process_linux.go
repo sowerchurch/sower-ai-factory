@@ -48,7 +48,8 @@ func inspect(pid int) (identity, error) {
 	}
 	return identity{p, g, sid, f[19], strings.TrimSpace(string(boot))}, nil
 }
-func sameProcess(w identity) bool { c, e := inspect(w.PID); return e == nil && c == w }
+func inspectSpawn(pid int) (identity, error) { return inspect(pid) }
+func sameProcess(w identity) bool            { c, e := inspect(w.PID); return e == nil && c == w }
 func scanGroup(w identity) (bool, error) {
 	if w.Group <= 1 || w.Session <= 1 || w.Boot == "" {
 		return false, errors.New("incomplete process group identity")
