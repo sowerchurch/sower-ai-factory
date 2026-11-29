@@ -36,7 +36,19 @@ This is **configuration lookup separation, not a security sandbox**. Project, an
 - Approval required for shell commands, edits and external-directory access; operational MCP deny rules and sudo/git-push policy denies. These patterns are not an exhaustive dangerous-command detector.
 - Guardrails for Ponytail scope, Epic + Tasks only (no Subtasks), task/RFC review, independent validation, batched blocking questions and human-approved uncertain recovery. These instructions do not implement a runner.
 
-## MCP onboarding
+## MCPs we will use
+
+| MCP | Purpose | Usage |
+| --- | --- | --- |
+| **Atlassian** | Jira Epics and Tasks, blocking questions and execution summaries; Confluence RFCs and requirements. | Core coordination integration, granted to the orchestrator. |
+| **GitHub** | Repository inspection, pull requests, code reviews and CI results. | Enable when repository/PR work requires it. |
+| **Companion** | Shared project documentation, architecture decisions, standards and implementation guidance. | Enable for shared-documentation and guidance workflows. |
+| **Supabase** | Inspect database schema, logs and advisories; support explicitly approved database work. | Optional, task-specific access; prefer local development. |
+| **Better Stack** | Investigate logs, metrics, traces, errors, monitors and incidents. | Optional, for observability and incident investigation. |
+
+These are the planned integrations, not connections established by `make install`. All ship disabled; enable only the servers needed for the approved task and grant access explicitly. Jira and Confluence use the same Atlassian MCP. Production changes require separate approval.
+
+### MCP onboarding
 
 Templates include disabled definitions for Atlassian, GitHub, Supabase, Better Stack and local Companion. No credentials, private endpoint details or developer-specific absolute binary paths are included.
 
