@@ -1,142 +1,174 @@
 # Sower AI Factory
 
-A systemd user timer asks **OpenCode to poll Jira through your existing Atlassian MCP**. No Jira REST client, API token or separate bot account is required. A local lock prevents overlapping invocations; durable checkpoints stop automatic replay after interruption.
+A standalone Go CLI that asks **OpenCode to poll Jira through your existing Atlassian MCP**. No Python, Jira REST client, API token or separate bot account is required. Linux and macOS are supported on AMD64 and ARM64; Windows is not supported.
 
-`make install` configures, validates and starts polling. It does not approve Tasks. Polling uses model tokens, even when no Task is ready. `make check` verifies installed files without starting polling.
+Installation does **not** start execution. There is no mandatory daemon, systemd service or OS scheduler. Local locks prevent overlapping invocations, and durable state blocks automatic replay after uncertain execution.
 
-## Install / upgrade
+## Install or upgrade the CLI
 
-Requirements: Linux, Git, Make, Python 3.11+, OpenCode 2.2.2, model access and your authenticated Atlassian MCP. Installation also needs access to the private `sowerchurch/sower-ai-guardrails` repository. If Companion is absent, Go 1.27.3+ installs pinned Companion v0.2.0.
-
-```sh
-git clone https://github.com/sowerchurch/sower-ai-factory.git
-cd sower-ai-factory
-make install
-make check
-```
-
-Run as your normal user, never sudo. The default destination is `${XDG_CONFIG_HOME:-$HOME/.config}/sower-ai-factory`; use `INSTALL_DIR=/absolute/path` consistently to override it.
-
-The approval list is empty by default. Ask an agent connected to Atlassian MCP: "Resolve the intended human approver's Jira account ID. Ask me who should approve if unclear, and verify the identity through Atlassian before returning the ID." Then run `make install APPROVAL_ACCOUNT_ID=<verified-account-id>`, or configure `authorized_account_ids` yourself. Existing nonempty approval lists and unrelated settings are preserved; no account argument is needed when a list is already configured. If neither is supplied, installation stops before activation and does not start polling.
-
-Once an approval list is configured, installation enables headless execution, runs the installed-file check and local runtime readiness check, then enables/starts the timer. A failed check prevents the start step, but does not stop an already-running timer. Checks do not approve a Task or establish live MCP authentication.
-
-Unchanged factory-managed files are upgraded using a private hash manifest. Locally edited managed files cause a named conflict, not an overwrite. Operator-edited `factory/runtime.json`, credentials, existing run data/worktrees, personal OpenCode settings and Companion stores are preserved. Obsolete unchanged managed REST modules are removed; the old SQLite database remains as historical state.
-
-Installation replaces the known old continuous service with a oneshot service and timer, then configures/checks/starts polling. An active legacy service is stopped before replacement; unknown or locally edited units are not overwritten. No lingering, system-wide service, merge or deployment is enabled.
-
-## Existing MCP and authentication
-
-Automated polling uses your **normal OpenCode user and project configuration**, including Atlassian OAuth and project agent routing. It does not redirect `XDG_CONFIG_HOME` to the factory profile, copy tokens, or use `factory/credentials.env`. That obsolete credentials file may be removed manually if you no longer need it; installation does not delete secrets.
-
-In your usual OpenCode session, open `/mcps`, confirm Atlassian is connected, and sign in if required. Grant the orchestrator access to Atlassian in your existing configuration if it is restricted. Model authentication must also work for the same Linux user. Installation checks are not evidence that either authentication works headlessly.
-
-Your Jira account can perform both MCP operations and human approvals. The agent must not approve its own work or interpret its own comments as human authorization. Configure the account IDs allowed to approve Tasks; no distinct bot identity is required.
-
-## Configuration and diagnostics
-
-Edit `<INSTALL_DIR>/factory/runtime.json`. Existing configuration is preserved; obsolete REST/bot settings are ignored by the new launcher.
-
-- `project_dir`: the application checkout, normally `~/projetos/sower-monorepo`.
-- `authorized_account_ids`: Jira account IDs permitted to approve work.
-- `jira_project` / `task_type_id`: `SOW` / `10003` (Tarefa) for Sower.
-- `enabled`: explicit permission to invoke the polling agent.
-- `auto_approve`: explicit consent to OpenCode `--auto`, which approves tools not explicitly denied. Review effective permissions before enabling it.
-- `max_runtime_seconds`: the invocation bound; the timer waits until the previous invocation finishes before its next interval.
+Download the installer, inspect it, then run it as your normal user—not with `sudo`:
 
 ```sh
-PROFILE="${XDG_CONFIG_HOME:-$HOME/.config}/sower-ai-factory" # Adjust for a custom INSTALL_DIR.
-PYTHONPATH="$PROFILE/lib" python3 -P -m sower_factory --config "$PROFILE/factory/runtime.json" doctor
-PYTHONPATH="$PROFILE/lib" python3 -P -m sower_factory --config "$PROFILE/factory/runtime.json" status
-systemctl --user status sower-ai-factory.timer sower-ai-factory.service
-journalctl --user -u sower-ai-factory.service -n 50
+curl --fail --location --proto '=https' --proto-redir '=https' \
+  https://github.com/sowerchurch/sower-ai-factory/releases/latest/download/setup.sh \
+  -o setup.sh
+less setup.sh
+sh setup.sh
+export PATH="$HOME/.local/bin:$PATH"
+sower-factory --version
 ```
 
-`make install` enables the **timer**, not a continuous daemon. To disable/stop the timer and stop the current service, run `python3 scripts/service.py stop --profile "$PROFILE"`. The default interval is five minutes after the preceding invocation finishes; there is no catch-up queue of missed model calls.
+The installer requires `curl`, `tar`, and `sha256sum` (Linux) or `shasum` (macOS). It selects the native archive, verifies its SHA-256 checksum and contents, then atomically installs only `sower-factory` into `~/.local/bin`. It does not configure a profile, install Companion or invoke OpenCode. No Go compiler or Python is needed to install the release binary.
 
-Scheduling is defined by the timer, not the legacy `poll_seconds` setting. Old bot/token, role-file, worker-agent and attempt-count settings no longer control the MCP launcher. `allow_push: false` instructs the agent to stop at validated local artifacts rather than publish a PR.
+Re-run the installer to upgrade to the latest published build. To pin a release, use `sh setup.sh --version build-<full40hexsha>`, replacing the placeholder with the full commit SHA. `INSTALL_DIR=/absolute/bin/path sh setup.sh` changes the **binary destination**.
 
-For preparation without activation, run `python3 scripts/install.py install` (add `--destination /absolute/path` for a custom installation). `make check` does not select Tasks; `make install` starts the timer, which may immediately invoke OpenCode and process an already approved Task.
+Every successful push to `main` publishes a `build-<full40hexsha>` release and marks it latest after native tests and bundle verification pass. Each release contains four platform archives, `setup.sh`, and `SHA256SUMS`. A merge alone does not mean the release is already available; check [Actions](https://github.com/sowerchurch/sower-ai-factory/actions) and [Releases](https://github.com/sowerchurch/sower-ai-factory/releases).
 
-## AI-assisted setup prompt
+## Configure a profile
 
-Paste this into your normal OpenCode session to finish setup or investigate a blocked invocation:
+Runtime/setup prerequisites: Git, OpenCode with model access, Companion, and access to the private `sowerchurch/sower-ai-guardrails` repository. Your normal OpenCode configuration must have authenticated Atlassian MCP access. Setup uses an available Companion executable; it does not bootstrap Companion through Go.
 
-```text
-Configure and verify ~/projetos/sower-ai-factory for this Linux user using the
-existing OMO Slim orchestrator and authenticated Atlassian MCP. Do not introduce
-a separate/legacy church orchestrator, bot account, Jira REST client or API token.
-
-1. Read README.md, the installed factory/runtime.json, checkpoint and the latest
-   factory service logs. Preserve personal OpenCode settings, Companion stores,
-   credentials, application changes and all existing run/worktree artifacts.
-2. Ask me who the intended human approver is if unclear. Through Atlassian MCP,
-   resolve and verify their account ID, inspect SOW's actual Task
-   type and workflow status names, and read RFC 0018 page 52559875. Never infer
-   workflow statuses from board column names or copy obsolete runtime defaults.
-3. Configure the installed approval list if empty; preserve an existing custom
-   list unless I approve changing it. Use OMO Slim's existing orchestrator and
-   project-specific routing. Inspect AGENTS.md/CLAUDE.md and native executor
-   definitions. If stale legacy role references conflict with current routing,
-   explain the smallest correction and obtain approval before editing application
-   repository instructions. Do not invent placeholder role definitions.
-4. Check model/MCP access with read-only requests. Confirm that the configured
-   ready status is accepted by Jira. Diagnose blocked or interrupted checkpoints;
-   do not delete state, clear recovery, duplicate a worker or replay uncertain
-   external actions without investigating and obtaining recovery approval.
-5. Run python3 scripts/install.py install, then make check. Run the documented
-   runtime doctor after configuration is ready. Fix only approved
-   setup/configuration problems. Report what each check establishes and what
-   remains unverified. Never print or commit credentials or OAuth state.
-6. Ask before starting polling if I have not explicitly authorized activation in
-   this conversation. Once authorized and prerequisites are satisfied, use
-   make install (configure/check/start), then verify timer state and the first
-   completed structured result—not just process startup. If already running,
-   inspect it without creating another dispatcher.
-
-Setup permission is not Task approval. Only explicitly human-approved ai-ready
-Tasks may execute; never dispatch Epics/Subtasks, self-approve, merge, deploy,
-run production migrations, or broaden scope. Report blockers honestly rather
-than bypassing guards. End with configured values (no secrets), checks performed,
-timer/last-run state, and any remaining human decisions.
+```sh
+# Prepare files only; execution remains disabled for a new profile.
+sower-factory install --project-dir "$HOME/projetos/sower-monorepo"
+sower-factory check
 ```
+
+Default profile directories:
+
+- Linux: `${XDG_CONFIG_HOME:-$HOME/.config}/sower-ai-factory`
+- macOS: `$HOME/Library/Application Support/sower-ai-factory`
+
+Use `--profile /absolute/path` consistently on profile commands to override the default. Runtime commands also accept `--config /path/to/factory/runtime.json`; when both flags are supplied, the config must be inside the profile. Keep profiles private and avoid symlinked paths.
+
+Ask an agent using Atlassian MCP to resolve and verify the intended human approver's Jira account ID; do not guess it. After reviewing permissions and explicitly consenting to headless automatic tool execution:
+
+```sh
+sower-factory install --account-id VERIFIED_ACCOUNT_ID \
+  --project-dir "$HOME/projetos/sower-monorepo" --enable
+sower-factory check
+sower-factory doctor
+```
+
+Replace `VERIFIED_ACCOUNT_ID` before running. `--enable` sets `enabled` and `auto_approve`; it does **not** approve Tasks or start execution. An existing nonempty approval list is preserved. Installation without `--enable` does not disable an already-enabled profile.
+
+Upgrades preserve operator configuration, credentials, existing run data/worktrees, personal OpenCode settings and Companion stores. Unchanged managed files are upgraded using a hash manifest; locally edited managed files produce a named conflict instead of being overwritten.
+
+## Configuration and authentication
+
+Edit `<profile>/factory/runtime.json`:
+
+- `project_dir`: the application checkout.
+- `authorized_account_ids`: verified human Jira accounts allowed to approve work.
+- `jira_project` / `task_type_id`: defaults are `SOW` / `10003` (Tarefa); verify actual workflow statuses through MCP.
+- `enabled` and `auto_approve`: both must be true for execution. Automatic tools are a separate consent from Task approval; review effective OpenCode permissions first.
+- `max_runtime_seconds`: invocation timeout, from 1 to 86400 seconds.
+- `allow_push`: defaults to false; instructs the agent to stop at validated local artifacts rather than publish a PR.
+
+Execution uses your **normal OpenCode user and project configuration**, including Atlassian OAuth and project agent routing. It does not redirect `XDG_CONFIG_HOME` to the factory profile or use legacy `factory/credentials.env`. In your usual OpenCode session, confirm Atlassian MCP and model authentication work for the same OS user. Never print or commit credentials or OAuth state.
+
+`check` validates installed managed files offline. `doctor` checks local runtime readiness; neither proves live model/MCP authentication or successful delivery.
+
+## Run and observe
+
+```sh
+# Explicitly invoke one polling/dispatch attempt in the foreground.
+sower-factory run-once
+
+# Inspect without starting another dispatcher.
+sower-factory status --json
+sower-factory watch
+sower-factory logs --follow
+sower-factory logs --stderr
+```
+
+`watch` observes state; it is not a polling scheduler. `logs` shows structured events, while `--stderr` selects diagnostics. Polling consumes model tokens even if no Task is ready.
+
+For recurring execution, choose your own scheduler and invoke `run-once` with the same profile and authenticated user environment. Linux setup includes optional systemd artifacts inside the profile, but never activates them. No scheduler is required on either platform; missed invocations are not automatically replayed by the CLI.
+
+## Migrate from the Python/systemd installation
+
+Do not run the old dispatcher alongside the Go CLI. On Linux, `install` and `run-once` refuse detected legacy units in your conventional user unit directory and report manual migration steps. The CLI does not stop or remove them for you.
+
+1. Inspect and disable the old timer: `systemctl --user disable --now sower-ai-factory.timer`.
+2. Stop the old service: `systemctl --user stop sower-ai-factory.service`.
+3. Archive the known old service/timer files from `${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user`, then run `systemctl --user daemon-reload`. Move only files that actually exist; preserve custom units for investigation.
+4. Confirm no old worker remains, install the Go profile, and run `check`, `doctor` and `status` before explicit execution.
+
+Detection covers only that conventional directory, not every possible scheduler. Preserve historical databases, checkpoints and artifacts; do not clear state to bypass recovery. Python launch/service scripts and the old configure/check/start behavior of `make install` no longer apply.
+
+## Interruption, cancellation and recovery
+
+The runner persists intent before starting OpenCode. Failures, missing/malformed results and interrupted execution can require investigation; a zero process exit is not proof of task completion. An uncertain invocation is not silently relaunched.
+
+```sh
+sower-factory status --json
+sower-factory cancel SOW-123
+
+# Only after investigating and resolving uncertainty:
+sower-factory recover SOW-123 --reason "Investigated and resolved the interrupted attempt"
+```
+
+Both `cancel` and `recover` also accept `run:ID` from the recorded run identity. Inspect logs, saved state, Jira, the worktree and actual processes before recovery. Recovery must not bypass a surviving worker or replay uncertain external actions; it preserves prior context rather than declaring delivery successful.
+
+Use one factory per Jira queue. Local locks cannot coordinate different PCs. Process groups do not contain detached processes or remote operations, so cancellation does not prove those stopped. State is not a backup.
 
 ## Task policy
 
 The supplied polling instructions require:
 
 - **Epic + Tasks only; never Subtasks or Epic execution.** Only approved Tasks with `ai-ready`, the ready status and no unresolved decision label are candidates.
-- Verify attributable human approval, current linked/approved Confluence RFC, acceptance criteria, scope and dependencies through MCP. Labels alone are not authorization. Missing or ambiguous approval blocks execution.
-- Reconcile saved task, worktree, branch, comments and PR before new work; keep one delivery per Task. Persist intended external actions before publishing and reconcile uncertain outcomes instead of duplicating comments/PRs.
-- Follow repository `AGENTS.md`, `CLAUDE.md`, required roles and skills. Missing mandatory roles block application changes, not MCP connectivity checks. The historical `church-orchestrator.md` placeholder is not an approved role.
-- Delegate implementation using existing project roles; require independent validation against the actual final commit before a draft PR. No automatic merge, deployment or production migration.
-- Batch blocking questions in a dedicated numbered Jira comment, checkpoint, and stop. Require complete human answers and a renewed ready handoff before continuation; no default decisions or automatic self-approval.
+- Verify attributable human approval, current linked/approved Confluence RFC, acceptance criteria, scope and dependencies through MCP. Labels alone are not authorization; missing or ambiguous approval blocks execution.
+- Reconcile saved task, worktree, branch, comments and PR before new work; keep one delivery per Task. Persist intended external actions before publication and reconcile uncertain outcomes rather than duplicating comments/PRs.
+- Follow repository `AGENTS.md`, `CLAUDE.md`, required roles and skills. Missing mandatory roles block application changes, not MCP connectivity checks. Do not invent placeholder roles.
+- Delegate implementation using existing project roles; require independent validation against the final commit before a draft PR. No automatic merge, deployment or production migration.
+- Batch blocking questions in a numbered Jira comment, checkpoint, and stop. Require complete human answers and a renewed ready handoff; never self-approve or silently choose defaults.
 
-The launcher enforces local exclusion, process bounds and interruption checkpoints. **The agent—not Python—performs Jira eligibility checks and publication reconciliation through MCP.** These instructions are not a deterministic Jira policy engine or OS sandbox. The normal profile may expose other MCPs/host credentials; review permissions accordingly.
+The Go runner enforces local exclusion, process bounds and durable recovery. **The agent performs Jira eligibility checks and publication reconciliation through MCP.** This is not a deterministic Jira policy engine or OS sandbox; the normal OpenCode profile may expose other MCPs and host credentials.
 
-## Interruption and recovery
+## AI-assisted setup prompt
 
-The launcher persists intent before starting OpenCode. Failure, missing/malformed result files or interrupted execution require operator investigation; a zero process exit is not proof of task completion. A subsequent timer tick does not silently relaunch an uncertain invocation.
+```text
+Configure Sower AI Factory for this Linux/macOS user using the Go CLI and my
+normal OpenCode orchestrator, project routing and authenticated Atlassian MCP.
+Read README.md, the installed runtime config, status and logs. Preserve personal
+settings, credentials, Companion stores, application changes and run artifacts.
 
-Inspect runtime `status` (command above), the private checkpoint/logs, Jira and actual worktree/process state. In that command, replace `status` with `recover --reason "what was investigated and resolved"` only after resolving uncertainty; recovery must not bypass a surviving worker. Recovery preserves prior task/checkpoint context for reconciliation, rather than declaring success. Replace `status` with `cancel SOW-123` to request cancellation of the current invocation without deleting artifacts.
+Resolve and verify my intended human approver through MCP; ask if unclear.
+Inspect actual Jira Task types/statuses and RFC 0018 (page 52559875). Preserve
+existing approval lists unless I authorize a change. Do not invent roles or
+change application repository instructions without permission.
 
-Use one factory per Jira queue. Local locks cannot coordinate two PCs. Process groups do not contain detached processes or remote operations; cancellation does not prove those stopped. State is not a backup.
+Use sower-factory install/check/doctor for setup and report their offline limits.
+Verify live model/MCP access with read-only requests. Ask before --enable or
+run-once unless I explicitly authorized them. Setup is not Task approval.
+Do not start a scheduler automatically, clear recovery state or duplicate a
+dispatcher. Investigate uncertain actions before requesting recovery approval.
 
-## Guardrails and Companion
-
-Installation initializes the pinned [`guardrails/`](guardrails/) submodule and a separate Companion home/configuration under `<INSTALL_DIR>/companion`. Companion reuses its own clone of `sowerchurch/sower-ai-guardrails`; the pinned submodule is a read-only reference, not its writable store. Neither personal Companion state nor `~/.companion-sower` is repointed. No Companion source changes are needed.
-
-The optional supervised launcher remains available:
-
-```sh
-python3 scripts/launch.py --project-dir "$HOME/projetos/sower-monorepo"
+Only human-approved eligible Tasks may execute. Never self-approve, merge,
+deploy, run production migrations or broaden scope. Report configured values
+(no secrets), checks performed, runtime state and remaining human decisions.
 ```
 
-Unlike automated polling, this uses the isolated factory OpenCode profile with pinned Slim configuration and optional MCPs disabled initially. It does not start the timer. Use your normal OpenCode session for existing MCP authentication; do not assume the isolated interactive profile has identical MCP grants.
+## Development and verification
 
-## Verification limits
+Building from source requires Go 1.25+; Make is optional:
 
-`python3 -m unittest discover -s tests` uses local fixtures/fake OpenCode executables; it does not call models or mutate Jira. `make check` verifies installed managed files offline, not MCP/model connectivity. Prove one intentionally approved real delivery and an interruption drill before relying on unattended operation. No token/cost accounting or external outage detector is included.
+```sh
+git clone https://github.com/sowerchurch/sower-ai-factory.git
+cd sower-ai-factory
+make build
+./bin/sower-factory --help
+go test ./...
+go vet ./...
+sh scripts/test-install.sh
+```
+
+`make install` builds and prepares a profile; `make check` builds and checks it. Neither starts execution. Make's `INSTALL_DIR` means the **profile destination**, unlike `setup.sh`'s binary destination. Optional Make arguments are `APPROVAL_ACCOUNT_ID`, `PROJECT_DIR`, and `ENABLE=1`. `make bundle` builds all four release archives and checksums under `dist/`.
+
+Tests use local fixtures and fake OpenCode executables; they do not call models or mutate Jira. CI runs native Linux, macOS ARM64 and macOS Intel tests, installer adversarial tests and bundle verification. Prove an intentionally approved real delivery and an interruption drill before relying on unattended operation. No token/cost accounting or external outage detector is included.
+
+Setup keeps Companion home/configuration under `<profile>/companion`, separate from personal Companion state, with its own clone of `sowerchurch/sower-ai-guardrails`. The pinned [`guardrails/`](guardrails/) submodule is a reference, not Companion's writable store.
 
 - [RFC 0018](https://sowerchurch.atlassian.net/wiki/spaces/Sower/pages/52559875)
 - [Organization guardrails](https://github.com/sowerchurch/sower-ai-guardrails)
