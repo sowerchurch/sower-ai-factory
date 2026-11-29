@@ -206,7 +206,9 @@ sower-factory background disable
 
 After updating the CLI, run `sower-factory install` to refresh the profile, then `sower-factory background enable` to apply the one-minute schedule to an existing timer. Use the same `--profile DIR` for both commands if you use a custom profile. The original unmodified 15-minute timer can be upgraded only when its service still matches the selected profile; modified or foreign units are not overwritten.
 
-The systemd user manager needs access to OpenCode and the same authenticated environment as your terminal; local readiness checks do not prove model or MCP authentication. To diagnose service startup errors, use `journalctl --user -u sower-ai-factory.service`. These commands do not configure execution after logout or copy credentials.
+`background enable` resolves `opencode_bin` using your current PATH and saves its absolute path in the runtime configuration. This keeps systemd from selecting a different OpenCode installation. An explicitly configured absolute path remains unchanged. To select another installation later, update `opencode_bin` and run `background enable` again.
+
+The systemd user manager still needs the required tool PATH and authenticated environment; local readiness checks do not prove model or MCP authentication. To diagnose service startup errors, use `journalctl --user -u sower-ai-factory.service`. These commands do not configure execution after logout or copy credentials.
 
 Installation still never activates a scheduler. On other platforms, choose your own scheduler and invoke `run-once` with the same profile and authenticated environment. Missed invocations are not automatically replayed by the CLI.
 

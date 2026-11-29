@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -272,6 +273,25 @@ func background(i *invocation) error {
 	if !cfg.Enabled || !cfg.AutoApprove {
 		return errors.New("automatic tools are disabled; background enable does not grant consent (use install/start --enable explicitly)")
 	}
+	// Pin the executable selected in this invocation's environment before
+	// systemd starts the service under its independently managed PATH.
+	opencodeBin := cfg.OpenCodeBin
+	if filepath.IsAbs(opencodeBin) {
+		st, statErr := os.Stat(opencodeBin)
+		if statErr != nil || !st.Mode().IsRegular() || st.Mode().Perm()&0111 == 0 {
+			return fmt.Errorf("configured opencode executable is unavailable: %s", opencodeBin)
+		}
+	} else {
+		opencodeBin, err = exec.LookPath(opencodeBin)
+		if err != nil {
+			return fmt.Errorf("resolve opencode executable: %w", err)
+		}
+	}
+	opencodeBin, err = filepath.Abs(opencodeBin)
+	if err != nil {
+		return err
+	}
+	cfg.OpenCodeBin = opencodeBin
 	report, healthy := backgroundDoctor(cfg)
 	if !healthy {
 		return fmt.Errorf("doctor found issues; background timer was not enabled: %v", report)
@@ -307,6 +327,11 @@ func background(i *invocation) error {
 	}
 	if legacyTimer && !serviceExists {
 		return errors.New("legacy timer is not owned by the selected profile; refusing replacement")
+	}
+	// Mutate only after both unit paths have passed conflict preflight.
+	runtimePath := filepath.Join(i.profile, "factory", "runtime.json")
+	if err = persistOpenCodeBin(runtimePath, opencodeBin); err != nil {
+		return err
 	}
 	if err = os.MkdirAll(unitDir, 0700); err != nil {
 		return err
@@ -351,7 +376,7 @@ func background(i *invocation) error {
 			return fmt.Errorf("systemctl %s failed; activation may be partial: %w: %s", strings.Join(args[1:], " "), e, strings.TrimSpace(string(out)))
 		}
 	}
-	fmt.Fprintln(i.out, "Background timer enabled (1-minute cadence).")
+	fmt.Fprintf(i.out, "Background timer enabled (1-minute cadence); opencode=%s\n", opencodeBin)
 	return nil
 }
 
@@ -404,6 +429,51 @@ func replaceLegacyTimer(path string, legacy, replacement []byte) error {
 		return fmt.Errorf("unit changed at %s; refusing replacement", path)
 	}
 	return os.Rename(tmp, path)
+}
+
+func persistOpenCodeBin(path, bin string) error {
+	if err := config.RejectSymlinks(path); err != nil {
+		return err
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	var fields map[string]json.RawMessage
+	if err = json.Unmarshal(b, &fields); err != nil {
+		return err
+	}
+	value, _ := json.Marshal(bin)
+	fields["opencode_bin"] = value
+	b, err = json.MarshalIndent(fields, "", "  ")
+	if err != nil {
+		return err
+	}
+	if err = config.RejectSymlinks(path); err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(filepath.Dir(path), ".runtime-*.tmp")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	if err = f.Chmod(0600); err == nil {
+		_, err = f.Write(b)
+	}
+	if err == nil {
+		err = f.Sync()
+	}
+	ce := f.Close()
+	if err == nil {
+		err = ce
+	}
+	if err != nil {
+		return err
+	}
+	if err = config.RejectSymlinks(path); err != nil {
+		return err
+	}
+	return os.Rename(f.Name(), path)
 }
 
 func install(i *invocation) error {

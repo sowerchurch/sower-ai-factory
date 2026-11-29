@@ -268,7 +268,11 @@ func TestBackgroundEnableFlow(t *testing.T) {
 	oldOS, oldCtl, oldDoc := backgroundGOOS, backgroundSystemctl, backgroundDoctor
 	t.Cleanup(func() { backgroundGOOS, backgroundSystemctl, backgroundDoctor = oldOS, oldCtl, oldDoc })
 	backgroundGOOS = "linux"
-	backgroundDoctor = func(config.Config) (map[string]any, bool) { return map[string]any{"ready": true}, true }
+	var doctorBins []string
+	backgroundDoctor = func(c config.Config) (map[string]any, bool) {
+		doctorBins = append(doctorBins, c.OpenCodeBin)
+		return map[string]any{"ready": true}, true
+	}
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, "xdg"))
@@ -282,13 +286,17 @@ func TestBackgroundEnableFlow(t *testing.T) {
 	if err := os.WriteFile(comp, []byte(script), 0700); err != nil {
 		t.Fatal(err)
 	}
+	opencode := filepath.Join(bin, "opencode")
+	if err := os.WriteFile(opencode, []byte("#!/bin/sh\nexit 0\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
 	t.Setenv("PATH", bin)
 	var out, stderr bytes.Buffer
 	if err := Execute([]string{"install", "--profile", profile}, &out, &stderr); err != nil {
 		t.Fatal(err)
 	}
 	rp := filepath.Join(profile, "factory", "runtime.json")
-	b, _ := json.Marshal(map[string]any{"version": 1, "enabled": true, "auto_approve": true, "authorized_account_ids": []string{"operator"}, "project_dir": home})
+	b, _ := json.Marshal(map[string]any{"version": 1, "enabled": true, "auto_approve": true, "authorized_account_ids": []string{"operator"}, "project_dir": home, "unknown_extension": "preserve-me"})
 	if err := os.WriteFile(rp, b, 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -301,47 +309,79 @@ func TestBackgroundEnableFlow(t *testing.T) {
 	if len(calls) != 2 || strings.Join(calls[0], " ") != "--user daemon-reload" || strings.Join(calls[1], " ") != "--user enable --now sower-ai-factory.timer" {
 		t.Fatalf("calls: %v", calls)
 	}
-	// Exact historical timer with selected-profile service is safely upgraded.
-	userUnits := filepath.Join(home, "xdg", "systemd", "user")
-	legacy := "[Unit]\nDescription=Schedule Sower AI Factory (manual user timer)\n\n[Timer]\nOnBootSec=10min\nOnUnitInactiveSec=15min\nAccuracySec=5min\nUnit=sower-ai-factory.service\n\n[Install]\nWantedBy=timers.target\n"
-	if err := os.WriteFile(filepath.Join(userUnits, "sower-ai-factory.timer"), []byte(legacy), 0600); err != nil {
+
+	var persisted map[string]any
+	if b, err := os.ReadFile(rp); err != nil {
+		t.Fatal(err)
+	} else if err := json.Unmarshal(b, &persisted); err != nil {
 		t.Fatal(err)
 	}
-	if err := invoke("background", "status", "--profile", profile); err != nil || strings.Contains(out.String(), "conflict") {
-		t.Fatalf("legacy ownership status: %v %s", err, out.String())
+	if persisted["opencode_bin"] != opencode || persisted["unknown_extension"] != "preserve-me" {
+		t.Fatalf("runtime config not pinned/preserved: %v", persisted)
 	}
-	if err := invoke("background", "disable", "--profile", profile); err != nil {
-		t.Fatalf("legacy timer disable: %v", err)
+	if st, err := os.Stat(rp); err != nil || st.Mode().Perm() != 0600 {
+		t.Fatalf("runtime mode: %v %v", st, err)
 	}
-	serviceBytes, err := os.ReadFile(filepath.Join(profile, "systemd", "sower-ai-factory.service"))
-	if err != nil {
+	if len(doctorBins) != 1 || doctorBins[0] != opencode {
+		t.Fatalf("doctor executable: %v", doctorBins)
+	}
+	// A service-manager-style PATH containing another OpenCode must not affect subsequent enables.
+	servicePath := filepath.Join(home, "service-bin")
+	if err := os.MkdirAll(servicePath, 0700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(userUnits, "sower-ai-factory.service"), []byte("foreign profile"), 0600); err != nil {
+	if err := os.WriteFile(filepath.Join(servicePath, "opencode"), []byte("#!/bin/sh\nexit 1\n"), 0700); err != nil {
 		t.Fatal(err)
 	}
-	if err := invoke("background", "enable", "--profile", profile); err == nil {
-		t.Fatal("legacy timer with foreign service must not be upgraded")
-	}
-	if err := os.WriteFile(filepath.Join(userUnits, "sower-ai-factory.service"), serviceBytes, 0600); err != nil {
-		t.Fatal(err)
-	}
-	calls = nil
-	if err := invoke("background", "enable", "--profile", profile); err != nil {
-		t.Fatalf("legacy timer upgrade: %v", err)
-	}
-	updated, err := os.ReadFile(filepath.Join(userUnits, "sower-ai-factory.timer"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if strings.Contains(string(updated), "15min") || !strings.Contains(string(updated), "OnUnitInactiveSec=1min") {
-		t.Fatalf("timer not upgraded: %s", updated)
-	}
-	if len(calls) != 3 || strings.Join(calls[2], " ") != "--user restart sower-ai-factory.timer" {
-		t.Fatalf("upgrade systemctl calls: %v", calls)
-	}
+	t.Setenv("PATH", servicePath+string(os.PathListSeparator)+bin)
+
 	if err := invoke("background", "enable", "--profile", profile); err != nil {
 		t.Fatalf("repeat enable: %v", err)
+	}
+	if doctorBins[len(doctorBins)-1] != opencode {
+		t.Fatalf("PATH overrode pinned executable: %v", doctorBins)
+	}
+	// An explicitly configured absolute executable is honored, too.
+	custom := filepath.Join(home, "custom-opencode")
+	if err := os.WriteFile(custom, []byte("#!/bin/sh\nexit 0\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	var raw map[string]json.RawMessage
+	b, _ = os.ReadFile(rp)
+	if err := json.Unmarshal(b, &raw); err != nil {
+		t.Fatal(err)
+	}
+	raw["opencode_bin"], _ = json.Marshal(custom)
+	b, _ = json.Marshal(raw)
+	if err := os.WriteFile(rp, b, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := invoke("background", "enable", "--profile", profile); err != nil {
+		t.Fatal(err)
+	}
+	if doctorBins[len(doctorBins)-1] != custom {
+		t.Fatalf("explicit path not honored: %v", doctorBins)
+	}
+	// Missing executable fails before config mutation or activation.
+	missing := filepath.Join(home, "missing-opencode")
+	raw["opencode_bin"], _ = json.Marshal(missing)
+	b, _ = json.Marshal(raw)
+	if err := os.WriteFile(rp, b, 0600); err != nil {
+		t.Fatal(err)
+	}
+	beforeConfig, _ := os.ReadFile(rp)
+	beforeCalls := len(calls)
+	if err := invoke("background", "enable", "--profile", profile); err == nil || len(calls) != beforeCalls {
+		t.Fatalf("missing executable: err=%v calls=%v", err, calls)
+	}
+	afterConfig, _ := os.ReadFile(rp)
+	if !bytes.Equal(beforeConfig, afterConfig) {
+		t.Fatal("missing executable mutated config")
+	}
+	raw["opencode_bin"], _ = json.Marshal(opencode)
+	b, _ = json.Marshal(raw)
+	if err := os.WriteFile(rp, b, 0600); err != nil {
+		t.Fatal(err)
 	}
 	for _, failed := range []string{"daemon-reload", "enable"} {
 		failDir := filepath.Join(home, "fail-"+failed)
@@ -362,7 +402,7 @@ func TestBackgroundEnableFlow(t *testing.T) {
 	// Conflict discovered in timer must not publish the missing service.
 	dir := filepath.Join(home, "other")
 	t.Setenv("XDG_CONFIG_HOME", dir)
-	userUnits = filepath.Join(dir, "systemd", "user")
+	userUnits := filepath.Join(dir, "systemd", "user")
 	if err := os.MkdirAll(userUnits, 0700); err != nil {
 		t.Fatal(err)
 	}
@@ -401,6 +441,79 @@ func TestBackgroundEnableFlow(t *testing.T) {
 	if err := invoke("background", "enable", "--profile", profile); err == nil || len(calls) != before {
 		t.Fatalf("consent-disabled activation: err=%v calls=%v", err, calls)
 	}
+	// Exact historical timer with selected-profile service is safely upgraded.
+	b, _ = json.Marshal(map[string]any{"version": 1, "enabled": true, "auto_approve": true, "authorized_account_ids": []string{"operator"}, "project_dir": home, "opencode_bin": opencode})
+	if err := os.WriteFile(rp, b, 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, "xdg"))
+	userUnits = filepath.Join(home, "xdg", "systemd", "user")
+	legacy := "[Unit]\nDescription=Schedule Sower AI Factory (manual user timer)\n\n[Timer]\nOnBootSec=10min\nOnUnitInactiveSec=15min\nAccuracySec=5min\nUnit=sower-ai-factory.service\n\n[Install]\nWantedBy=timers.target\n"
+	if err := os.WriteFile(filepath.Join(userUnits, "sower-ai-factory.timer"), []byte(legacy), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := invoke("background", "status", "--profile", profile); err != nil || strings.Contains(out.String(), "conflict") {
+		t.Fatalf("legacy ownership status: %v %s", err, out.String())
+	}
+	if err := invoke("background", "disable", "--profile", profile); err != nil {
+		t.Fatalf("legacy timer disable: %v", err)
+	}
+	serviceBytes, err := os.ReadFile(filepath.Join(profile, "systemd", "sower-ai-factory.service"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(userUnits, "sower-ai-factory.service"), []byte("foreign profile"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := invoke("background", "enable", "--profile", profile); err == nil {
+		t.Fatal("legacy timer with foreign service must not be upgraded")
+	}
+	if err := os.WriteFile(filepath.Join(userUnits, "sower-ai-factory.service"), serviceBytes, 0600); err != nil {
+		t.Fatal(err)
+	}
+	calls = nil
+	if err := invoke("background", "enable", "--profile", profile); err != nil {
+		t.Fatalf("legacy timer upgrade: %v", err)
+	}
+	updated, err := os.ReadFile(filepath.Join(userUnits, "sower-ai-factory.timer"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(updated), "15min") || !strings.Contains(string(updated), "OnUnitInactiveSec=1min") {
+		t.Fatalf("timer not upgraded: %s", updated)
+	}
+	if len(calls) != 3 || strings.Join(calls[2], " ") != "--user restart sower-ai-factory.timer" {
+		t.Fatalf("upgrade systemctl calls: %v", calls)
+	}
+}
+
+func TestPersistOpenCodeBinRejectsSymlinks(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "target.json")
+	if err := os.WriteFile(target, []byte(`{"preserve":true}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "runtime.json")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	if err := persistOpenCodeBin(link, "/bin/opencode"); err == nil {
+		t.Fatal("expected symlink rejection")
+	}
+	b, err := os.ReadFile(target)
+	if err != nil || string(b) != `{"preserve":true}` {
+		t.Fatalf("symlink target changed: %q %v", b, err)
+	}
+	if err := os.Remove(link); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(dir, "absent"), link); err != nil {
+		t.Fatal(err)
+	}
+	if err := persistOpenCodeBin(link, "/bin/opencode"); err == nil {
+		t.Fatal("expected dangling symlink rejection")
+	}
+
 }
 
 func TestBackgroundSystemctlFailureAndParser(t *testing.T) {
