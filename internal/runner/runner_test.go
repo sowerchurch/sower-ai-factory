@@ -146,11 +146,75 @@ func TestPromptIncludesActionScopedTriageWithoutBypass(t *testing.T) {
 		"blocker scopes to its affected action", "without extra triage approval",
 		"Do not dispatch the blocked Task", "duplicate an active worker",
 		"blindly rerun checks", "smallest necessary human decision",
-		"Baseline failures remain failures", "independent final-commit review",
+		"Baseline failures remain failures", "Independent final-commit review",
 		"do not continue after stop/cancel", "Triage alone authorizes no repairs",
 	} {
 		if !strings.Contains(prompt, required) {
 			t.Errorf("prompt missing instruction %q", required)
+		}
+	}
+}
+
+func TestWaiverPromptAndCheckpointSnapshot(t *testing.T) {
+	for _, s := range []string{"eligible QA gates remain gates unless specifically waived", "factual failed/unknown results", "Independent final-commit review", "ai-needs-decision/ai-ready/ready"} {
+		if !strings.Contains(prompt, s) {
+			t.Errorf("waiver instructions missing %q", s)
+		}
+	}
+	w := map[string]any{"check": "duplication", "candidate_sha": "abc"}
+	got := configuredWaivers([]map[string]any{{"issue": "SOW-1", "authorized_account_id": "person", "quality_gate_waivers": []any{w}}, {"issue": "SOW-2"}})
+	if len(got) != 1 || got[0]["issue"] != "SOW-1" || got[0]["authorizer"] != "person" || got[0]["waivers"] == nil {
+		t.Fatalf("waiver snapshot=%#v", got)
+	}
+}
+
+func TestRunPropagatesWaiverToPromptAndDurableCheckpoint(t *testing.T) {
+	c, _ := runtimeFixture(t, "capture")
+	sha := strings.Repeat("a", 40)
+	c.OperatorAuthorizations = []map[string]any{{
+		"issue": "SOW-42", "authorized_account_id": "human", "rfc": "RFC-2", "version": "1", "scope": "bounded scope", "baseline": sha, "refinement": "accepted findings", "allowed_paths": []any{"apps/api-v2"}, "permissions": []any{"create_pr"}, "provenance": "direct operator instruction", "workflow_guidance": map[string]any{"pr": 1.0, "path": "projects/qa", "revision": sha, "consult": "read"},
+		"quality_gate_waivers": []any{
+			map[string]any{"human_account_id": "human", "check": "dependency-vulnerabilities", "action": "create-pr", "rationale": "accepted risk", "source": "operator grant", "policy_revision": sha, "candidate_sha": sha},
+			map[string]any{"human_account_id": "human", "check": "duplication", "action": "create-pr", "rationale": "accepted threshold", "source": "operator grant", "policy_revision": sha, "candidate_sha": sha},
+		},
+	}}
+	if err := Run(context.Background(), c, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	promptBytes, err := os.ReadFile(filepath.Join(c.StateDir, "captured-prompt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range []string{"SOW-42", "dependency-vulnerabilities", "duplication", sha, "operator grant", "do not demand a second Jira approval", "expired or revoked"} {
+		if !strings.Contains(string(promptBytes), s) {
+			t.Errorf("captured prompt missing %q", s)
+		}
+	}
+	status, err := Status(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot, ok := status["quality_gate_waiver_authorizations"].([]any)
+	if !ok || len(snapshot) != 1 {
+		t.Fatalf("checkpoint waiver snapshot=%#v", status["quality_gate_waiver_authorizations"])
+	}
+	b, _ := json.Marshal(snapshot[0])
+	for _, s := range []string{"SOW-42", "dependency-vulnerabilities", "duplication", sha} {
+		if !strings.Contains(string(b), s) {
+			t.Errorf("checkpoint snapshot missing %q: %s", s, b)
+		}
+	}
+	noGrant, _ := runtimeFixture(t, "capture")
+	if err := Run(context.Background(), noGrant, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	plain, err := os.ReadFile(filepath.Join(noGrant.StateDir, "captured-prompt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range []string{"Quality gate waiver handling", "authorized human Jira approval/reply", "current adopted canonical policy"} {
+		if !strings.Contains(string(plain), s) {
+			t.Errorf("no-grant prompt missing generic waiver instruction %q", s)
 		}
 	}
 }

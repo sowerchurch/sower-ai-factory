@@ -166,6 +166,50 @@ Edit `<profile>/factory/runtime.json`:
 - `max_runtime_seconds`: invocation timeout, from 1 to 86400 seconds.
 - `allow_push`: defaults to false; instructs the agent to stop at validated local artifacts rather than publish a PR.
 
+An operator may add `quality_gate_waivers` to an exact-issue entry in
+`operator_authorizations`. Each list entry has required fields `human_account_id`
+(matching the grant's authorized account and `authorized_account_ids`), `check`
+(`build`, `tests`, `formatting`, `static-analysis`, `coverage`,
+`dependency-vulnerabilities`, or `duplication`), `action` (`continue`, `deliver`,
+or `create-pr`), `rationale`, trusted `source`, `policy_revision`, and
+`candidate_sha` (40-character lowercase commit SHA). `policy_revision` is also a
+40-character lowercase hexadecimal SHA. A grant can list multiple distinct checks.
+`expires_at` must be RFC3339; `revoked` is boolean. Expired or revoked records
+remain audit data but must not be treated as applicable authorization.
+
+The following fragment is merged into an otherwise valid existing operator grant;
+it is not a standalone runtime configuration (the grant still requires existing
+RFC, scope, baseline, permissions, workflow-guidance and path fields):
+
+```json
+{
+  "issue": "SOW-123",
+  "authorized_account_id": "verified-account-id",
+  "quality_gate_waivers": [{
+    "human_account_id": "verified-account-id",
+    "check": "dependency-vulnerabilities",
+    "action": "create-pr",
+    "rationale": "Delivery accepted with the documented dependency findings.",
+    "source": "operator grant / attributable human instruction reference",
+    "policy_revision": "0123456789abcdef0123456789abcdef01234567",
+    "candidate_sha": "89abcdef0123456789abcdef0123456789abcdef",
+    "expires_at": "2030-01-01T00:00:00Z",
+    "revoked": false
+  }]
+}
+```
+
+Record and verify the adopted canonical policy revision before using waivers; a
+proposed/unmerged revision does not activate them. The configuration grant is
+trusted provenance and must not require a second Jira-authored waiver approval;
+authorized human Jira replies may also convey a waiver under canonical policy.
+Arbitrary Jira comments are not provenance. A waiver preserves the underlying
+failed/unknown verdict and never calls it passed. It applies only to its named QA
+gate, not security/access controls, external branch/platform protections, or
+independent actual-final-commit review. It does not authorize readiness-label
+changes; keep human handoff unless readiness transition is separately authorized.
+Runtime guidance is agent-enforced, not a technical policy enforcement boundary.
+
 Execution uses your **normal OpenCode user and project configuration**, including Atlassian OAuth and project agent routing. It does not redirect `XDG_CONFIG_HOME` to the factory profile. In your usual OpenCode session, confirm Atlassian MCP and model authentication work for the same OS user. Never print or commit credentials or OAuth state.
 
 `check` validates installed managed files offline. `doctor` checks local runtime readiness; neither proves live model/MCP authentication or successful delivery.

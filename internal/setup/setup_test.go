@@ -14,6 +14,22 @@ import (
 	"testing"
 )
 
+func TestBundledGuardrailsAllowOnlyNamedQAWaivers(t *testing.T) {
+	b, err := bundle.ReadFile("templates/opencode/guardrails.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := string(b)
+	for _, phrase := range []string{"Quality gate waivers", "delivery-stop/verdict rule", "failed/unknown", "independent review of the actual final commit", "readiness change", "An unrun waived check remains unknown"} {
+		if !strings.Contains(s, phrase) {
+			t.Errorf("guardrails missing %q", phrase)
+		}
+	}
+	if strings.Contains(s, "All factory fixes must be generic and Jira-task agnostic. Never inject a\n  Task-specific rule") {
+		t.Fatal("legacy blanket prohibition conflicts with explicit waiver rule")
+	}
+}
+
 func TestCheckRecoveryOnlyAllowsExactNoLaunchMarker(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
