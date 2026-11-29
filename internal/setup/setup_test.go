@@ -132,7 +132,7 @@ func TestInstallRendersManualGoUnitsWithoutActivation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(timer), "OnUnitInactiveSec=15min") || strings.Contains(string(timer), "Persistent=true") {
+	if !strings.Contains(string(timer), "OnBootSec=1min") || !strings.Contains(string(timer), "OnUnitInactiveSec=1min") || !strings.Contains(string(timer), "AccuracySec=1s") || strings.Contains(string(timer), "Persistent=true") {
 		t.Fatalf("unsafe timer schedule: %s", timer)
 	}
 	if err := Check(p); err != nil {

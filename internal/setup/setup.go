@@ -243,8 +243,8 @@ func run(profile string, o Options, check bool) error {
 			return er
 		}
 		service := fmt.Sprintf("[Unit]\nDescription=Sower AI Factory (manual user service)\n\n[Service]\nType=oneshot\nUMask=0077\nKillMode=control-group\nExecStart=%s run-once --profile=%s\nTimeoutStartSec=%ds\n", execPath, profileArg, cfg.MaxRuntimeSeconds+300)
-		// A 15-minute cadence is deliberately conservative: this is not cheap or deterministic Jira polling.
-		timer := "[Unit]\nDescription=Schedule Sower AI Factory (manual user timer)\n\n[Timer]\nOnBootSec=10min\nOnUnitInactiveSec=15min\nAccuracySec=5min\nUnit=sower-ai-factory.service\n\n[Install]\nWantedBy=timers.target\n"
+		// Schedule the next run one minute after the previous invocation finishes.
+		timer := "[Unit]\nDescription=Schedule Sower AI Factory (manual user timer)\n\n[Timer]\nOnBootSec=1min\nOnUnitInactiveSec=1min\nAccuracySec=1s\nUnit=sower-ai-factory.service\n\n[Install]\nWantedBy=timers.target\n"
 		for _, f := range []embeddedFile{{"systemd/sower-ai-factory.service", []byte(service)}, {"systemd/sower-ai-factory.timer", []byte(timer)}} {
 			rel := f.rel
 			files[rel] = digest(f.data)
