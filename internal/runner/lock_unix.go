@@ -18,7 +18,7 @@ func lockFile(path string) (*os.File, error) {
 	}
 	if e = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); e != nil {
 		f.Close()
-		return nil, fmt.Errorf("another dispatcher (including legacy) holds dispatcher.lock")
+		return nil, fmt.Errorf("another dispatcher holds dispatcher.lock")
 	}
 	return f, nil
 }

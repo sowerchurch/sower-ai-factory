@@ -43,7 +43,7 @@ func completeEventLines(path string, offset int64) ([][]byte, int64) {
 var errNoRows = sql.ErrNoRows
 
 // readCheckpoint is strictly observational: unlike checkpoint it never
-// migrates legacy state, creates tables/directories, or changes DB permissions.
+// migrates compatibility state, creates tables/directories, or changes DB permissions.
 func readCheckpoint(dir string) (map[string]any, error) {
 	dbpath := filepath.Join(dir, "factory.sqlite3")
 	if _, err := os.Lstat(dbpath); err == nil {

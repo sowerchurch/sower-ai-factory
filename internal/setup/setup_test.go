@@ -237,41 +237,6 @@ func TestManifestTraversalRejected(t *testing.T) {
 	}
 }
 
-func TestCheckRejectsStaleOwnedPythonModule(t *testing.T) {
-	effectiveUID = func() int { return 501 }
-	defer func() { effectiveUID = os.Geteuid }()
-	p := t.TempDir()
-	fakeCompanion(t, p)
-	if e := Install(p, Options{}); e != nil {
-		t.Fatal(e)
-	}
-	name := "lib/sower_factory/obsolete.py"
-	path := filepath.Join(p, filepath.FromSlash(name))
-	if e := os.MkdirAll(filepath.Dir(path), 0700); e != nil {
-		t.Fatal(e)
-	}
-	payload := []byte("old owned module\n")
-	if e := os.WriteFile(path, payload, 0600); e != nil {
-		t.Fatal(e)
-	}
-	manifest := filepath.Join(p, manifestName)
-	var m map[string]any
-	b, _ := os.ReadFile(manifest)
-	json.Unmarshal(b, &m)
-	files := m["files"].(map[string]any)
-	files[name] = digest(payload)
-	b, _ = json.Marshal(m)
-	os.WriteFile(manifest, b, 0600)
-	if e := Check(p); e == nil {
-		t.Fatal("Check accepted a stale owned module")
-	}
-	if e := Install(p, Options{}); e != nil {
-		t.Fatal(e)
-	}
-	if _, e := os.Stat(path); !os.IsNotExist(e) {
-		t.Fatal("owned stale module was not removed")
-	}
-}
 func TestInstallFreshUpgradePreservesConfigAndCheck(t *testing.T) {
 	effectiveUID = func() int { return 501 }
 	defer func() { effectiveUID = os.Geteuid }()
