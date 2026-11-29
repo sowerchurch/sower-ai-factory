@@ -148,6 +148,7 @@ func background(i *invocation) error {
 	}
 	installedService := filepath.Join(profile, "systemd", "sower-ai-factory.service")
 	installedTimer := filepath.Join(profile, "systemd", "sower-ai-factory.timer")
+	legacyTimerData := []byte("[Unit]\nDescription=Schedule Sower AI Factory (manual user timer)\n\n[Timer]\nOnBootSec=10min\nOnUnitInactiveSec=15min\nAccuracySec=5min\nUnit=sower-ai-factory.service\n\n[Install]\nWantedBy=timers.target\n")
 	serviceData, err := os.ReadFile(installedService)
 	if err != nil && i.backgroundAction == "enable" {
 		return fmt.Errorf("installed service unit unavailable: %w", err)
@@ -176,6 +177,27 @@ func background(i *invocation) error {
 		}
 		return true, nil
 	}
+	legacyTimerOwned := func() (bool, error) {
+		ownedService, e := ownership(service, serviceData)
+		if e != nil || !ownedService {
+			return false, e
+		}
+		st, e := os.Lstat(timer)
+		if os.IsNotExist(e) {
+			return false, nil
+		}
+		if e != nil {
+			return false, e
+		}
+		if !st.Mode().IsRegular() {
+			return false, fmt.Errorf("unit path %s is not a regular file; refusing foreign symlink or file", timer)
+		}
+		b, e := os.ReadFile(timer)
+		if e != nil {
+			return false, e
+		}
+		return string(b) == string(legacyTimerData), nil
+	}
 	if i.backgroundAction == "status" {
 		for n, p := range []string{service, timer} {
 			expected := serviceData
@@ -187,6 +209,11 @@ func background(i *invocation) error {
 				continue
 			}
 			ok, e := ownership(p, expected)
+			if n == 1 && e != nil {
+				if legacy, legacyErr := legacyTimerOwned(); legacyErr == nil && legacy {
+					ok, e = true, nil
+				}
+			}
 			if e != nil {
 				fmt.Fprintf(i.out, "%s ownership: conflict (%v)\n", filepath.Base(p), e)
 			} else if ok {
@@ -196,7 +223,7 @@ func background(i *invocation) error {
 			}
 		}
 		for _, unit := range []string{"sower-ai-factory.timer", "sower-ai-factory.service"} {
-			out, e := backgroundSystemctl("--user", "show", unit, "--property=LoadState,ActiveState,SubState,UnitFileState,NextElapseUSecRealtime")
+			out, e := backgroundSystemctl("--user", "show", unit, "--property=LoadState,ActiveState,SubState,UnitFileState,NextElapseUSecRealtime,NextElapseUSecMonotonic")
 			if e != nil {
 				return fmt.Errorf("systemctl status %s failed: %w: %s", unit, e, strings.TrimSpace(string(out)))
 			}
@@ -214,6 +241,11 @@ func background(i *invocation) error {
 				return errors.New("cannot verify selected profile ownership; refusing to disable shared timer")
 			}
 			owned, e := ownership(p, expected)
+			if n == 1 && e != nil {
+				if legacy, legacyErr := legacyTimerOwned(); legacyErr == nil && legacy {
+					owned, e = true, nil
+				}
+			}
 			if e != nil {
 				return e
 			}
@@ -270,8 +302,31 @@ func background(i *invocation) error {
 		return err
 	}
 	timerExists, err := ownership(timer, timerData)
+	legacyTimer := false
 	if err != nil {
-		return err
+		legacyTimer, err = legacyTimerOwned()
+		if err != nil {
+			return err
+		}
+		if !legacyTimer {
+			return fmt.Errorf("unit conflict at %s; refusing foreign or different-profile unit", timer)
+		}
+	}
+	if !timerExists {
+		legacyTimer, err = legacyTimerOwned()
+		if err != nil {
+			return err
+		}
+		if !legacyTimer {
+			if _, e := os.Lstat(timer); e == nil {
+				return fmt.Errorf("unit conflict at %s; refusing foreign or different-profile unit", timer)
+			} else if !os.IsNotExist(e) {
+				return e
+			}
+		}
+	}
+	if legacyTimer && !serviceExists {
+		return errors.New("legacy timer is not owned by the selected profile; refusing replacement")
 	}
 	// Mutate only after both unit paths have passed conflict preflight.
 	runtimePath := filepath.Join(i.profile, "factory", "runtime.json")
@@ -285,7 +340,13 @@ func background(i *invocation) error {
 		path   string
 		data   []byte
 		exists bool
-	}{{service, serviceData, serviceExists}, {timer, timerData, timerExists}} {
+	}{{service, serviceData, serviceExists}, {timer, timerData, timerExists || legacyTimer}} {
+		if pair.path == timer && legacyTimer {
+			if err := replaceLegacyTimer(timer, legacyTimerData, timerData); err != nil {
+				return err
+			}
+			continue
+		}
 		if pair.exists {
 			continue
 		}
@@ -305,14 +366,69 @@ func background(i *invocation) error {
 			return fmt.Errorf("write unit %s: %w", filepath.Base(pair.path), e)
 		}
 	}
-	for _, args := range [][]string{{"--user", "daemon-reload"}, {"--user", "enable", "--now", "sower-ai-factory.timer"}} {
+	argsList := [][]string{{"--user", "daemon-reload"}, {"--user", "enable", "--now", "sower-ai-factory.timer"}}
+	if legacyTimer {
+		argsList = append(argsList, []string{"--user", "restart", "sower-ai-factory.timer"})
+	}
+	for _, args := range argsList {
 		out, e := backgroundSystemctl(args...)
 		if e != nil {
 			return fmt.Errorf("systemctl %s failed; activation may be partial: %w: %s", strings.Join(args[1:], " "), e, strings.TrimSpace(string(out)))
 		}
 	}
-	fmt.Fprintf(i.out, "Background timer enabled (15-minute cadence); opencode=%s\n", opencodeBin)
+	fmt.Fprintf(i.out, "Background timer enabled (1-minute cadence); opencode=%s\n", opencodeBin)
 	return nil
+}
+
+func replaceLegacyTimer(path string, legacy, replacement []byte) error {
+	st, err := os.Lstat(path)
+	if err != nil {
+		return err
+	}
+	if !st.Mode().IsRegular() {
+		return fmt.Errorf("unit path %s is not a regular file; refusing foreign symlink or file", path)
+	}
+	current, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	if string(current) != string(legacy) {
+		return fmt.Errorf("unit changed at %s; refusing replacement", path)
+	}
+	f, err := os.CreateTemp(filepath.Dir(path), ".sower-ai-factory.timer-*")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	defer os.Remove(tmp)
+	if err = f.Chmod(0600); err == nil {
+		_, err = f.Write(replacement)
+	}
+	if err == nil {
+		err = f.Sync()
+	}
+	ce := f.Close()
+	if err == nil {
+		err = ce
+	}
+	if err != nil {
+		return err
+	}
+	st, err = os.Lstat(path)
+	if err != nil || !st.Mode().IsRegular() {
+		if err != nil {
+			return err
+		}
+		return fmt.Errorf("unit path %s changed; refusing replacement", path)
+	}
+	current, err = os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	if string(current) != string(legacy) {
+		return fmt.Errorf("unit changed at %s; refusing replacement", path)
+	}
+	return os.Rename(tmp, path)
 }
 
 func persistOpenCodeBin(path, bin string) error {
@@ -336,8 +452,7 @@ func persistOpenCodeBin(path, bin string) error {
 	if err = config.RejectSymlinks(path); err != nil {
 		return err
 	}
-	dir := filepath.Dir(path)
-	f, err := os.CreateTemp(dir, ".runtime-*.tmp")
+	f, err := os.CreateTemp(filepath.Dir(path), ".runtime-*.tmp")
 	if err != nil {
 		return err
 	}
@@ -348,8 +463,9 @@ func persistOpenCodeBin(path, bin string) error {
 	if err == nil {
 		err = f.Sync()
 	}
-	if closeErr := f.Close(); err == nil {
-		err = closeErr
+	ce := f.Close()
+	if err == nil {
+		err = ce
 	}
 	if err != nil {
 		return err

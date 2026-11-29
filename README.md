@@ -202,7 +202,9 @@ sower-factory background disable
 # Custom profile: append --profile /path/to/profile
 ```
 
-`enable` activates the existing systemd user timer. It schedules `run-once` roughly 15 minutes after each invocation finishes; it does not approve Tasks or grant automatic-tool consent. Only one profile can own the background units per user. `disable` stops future scheduled invocations without terminating a run already in progress.
+`enable` activates the existing systemd user timer. It schedules `run-once` one minute after each invocation finishes; runs do not overlap. It does not approve Tasks or grant automatic-tool consent. Only one profile can own the background units per user. `disable` stops future scheduled invocations without terminating a run already in progress.
+
+After updating the CLI, run `sower-factory install` to refresh the profile, then `sower-factory background enable` to apply the one-minute schedule to an existing timer. Use the same `--profile DIR` for both commands if you use a custom profile. The original unmodified 15-minute timer can be upgraded only when its service still matches the selected profile; modified or foreign units are not overwritten.
 
 `background enable` resolves `opencode_bin` using your current PATH and saves its absolute path in the runtime configuration. This keeps systemd from selecting a different OpenCode installation. An explicitly configured absolute path remains unchanged. To select another installation later, update `opencode_bin` and run `background enable` again.
 

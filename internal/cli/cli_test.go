@@ -230,6 +230,9 @@ func TestBackgroundActionsAndOwnership(t *testing.T) {
 	if len(calls) != 2 {
 		t.Fatalf("expected timer and service queries, got %v", calls)
 	}
+	if !strings.Contains(strings.Join(calls[0], " "), "NextElapseUSecMonotonic") {
+		t.Fatalf("monotonic timer property missing: %v", calls[0])
+	}
 	// Neither action needs valid runtime configuration.
 	if err := os.MkdirAll(filepath.Join(profile, "factory"), 0700); err != nil {
 		t.Fatal(err)
@@ -306,6 +309,7 @@ func TestBackgroundEnableFlow(t *testing.T) {
 	if len(calls) != 2 || strings.Join(calls[0], " ") != "--user daemon-reload" || strings.Join(calls[1], " ") != "--user enable --now sower-ai-factory.timer" {
 		t.Fatalf("calls: %v", calls)
 	}
+
 	var persisted map[string]any
 	if b, err := os.ReadFile(rp); err != nil {
 		t.Fatal(err)
@@ -330,6 +334,7 @@ func TestBackgroundEnableFlow(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", servicePath+string(os.PathListSeparator)+bin)
+
 	if err := invoke("background", "enable", "--profile", profile); err != nil {
 		t.Fatalf("repeat enable: %v", err)
 	}
@@ -436,6 +441,50 @@ func TestBackgroundEnableFlow(t *testing.T) {
 	if err := invoke("background", "enable", "--profile", profile); err == nil || len(calls) != before {
 		t.Fatalf("consent-disabled activation: err=%v calls=%v", err, calls)
 	}
+	// Exact historical timer with selected-profile service is safely upgraded.
+	b, _ = json.Marshal(map[string]any{"version": 1, "enabled": true, "auto_approve": true, "authorized_account_ids": []string{"operator"}, "project_dir": home, "opencode_bin": opencode})
+	if err := os.WriteFile(rp, b, 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, "xdg"))
+	userUnits = filepath.Join(home, "xdg", "systemd", "user")
+	legacy := "[Unit]\nDescription=Schedule Sower AI Factory (manual user timer)\n\n[Timer]\nOnBootSec=10min\nOnUnitInactiveSec=15min\nAccuracySec=5min\nUnit=sower-ai-factory.service\n\n[Install]\nWantedBy=timers.target\n"
+	if err := os.WriteFile(filepath.Join(userUnits, "sower-ai-factory.timer"), []byte(legacy), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := invoke("background", "status", "--profile", profile); err != nil || strings.Contains(out.String(), "conflict") {
+		t.Fatalf("legacy ownership status: %v %s", err, out.String())
+	}
+	if err := invoke("background", "disable", "--profile", profile); err != nil {
+		t.Fatalf("legacy timer disable: %v", err)
+	}
+	serviceBytes, err := os.ReadFile(filepath.Join(profile, "systemd", "sower-ai-factory.service"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(userUnits, "sower-ai-factory.service"), []byte("foreign profile"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := invoke("background", "enable", "--profile", profile); err == nil {
+		t.Fatal("legacy timer with foreign service must not be upgraded")
+	}
+	if err := os.WriteFile(filepath.Join(userUnits, "sower-ai-factory.service"), serviceBytes, 0600); err != nil {
+		t.Fatal(err)
+	}
+	calls = nil
+	if err := invoke("background", "enable", "--profile", profile); err != nil {
+		t.Fatalf("legacy timer upgrade: %v", err)
+	}
+	updated, err := os.ReadFile(filepath.Join(userUnits, "sower-ai-factory.timer"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(updated), "15min") || !strings.Contains(string(updated), "OnUnitInactiveSec=1min") {
+		t.Fatalf("timer not upgraded: %s", updated)
+	}
+	if len(calls) != 3 || strings.Join(calls[2], " ") != "--user restart sower-ai-factory.timer" {
+		t.Fatalf("upgrade systemctl calls: %v", calls)
+	}
 }
 
 func TestPersistOpenCodeBinRejectsSymlinks(t *testing.T) {
@@ -464,6 +513,7 @@ func TestPersistOpenCodeBinRejectsSymlinks(t *testing.T) {
 	if err := persistOpenCodeBin(link, "/bin/opencode"); err == nil {
 		t.Fatal("expected dangling symlink rejection")
 	}
+
 }
 
 func TestBackgroundSystemctlFailureAndParser(t *testing.T) {
