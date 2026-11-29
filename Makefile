@@ -5,7 +5,7 @@ INSTALL_DIR ?=
 
 help:
 	@printf '%s\n' 'make install  Install the setup-only factory bundle (does not run Jira/OpenCode)' 'make check    Compare installed files with templates (read-only)' 'make run PROJECT_DIR=...  Manually launch supervised OpenCode profile' 'make test     Run unit tests'
-	@printf '%s\n' 'Setup README: https://github.com/gabriwl165/ai-guardrails/pull/8'
+	@printf '%s\n' 'Setup README: README.md'
 
 install:
 	$(PYTHON) scripts/install.py install $(if $(INSTALL_DIR),--destination "$(INSTALL_DIR)",)
