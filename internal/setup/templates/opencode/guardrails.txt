@@ -29,6 +29,19 @@ Authority and scope
   question/reply reconciliation and waiting. Derive routine implementation details
   and observed baseline SHA within approved scope; known agent comments are never
   approval. Reuse accepted verified evidence unless materially changed or revoked.
+- A blocker applies to the affected action, not automatically all safe work. Without
+  extra triage approval, bounded read-only diagnosis/reconciliation within approved
+  Task and access permissions is allowed: compare existing code/log evidence and
+  baseline/candidate, and inspect existing processes, sessions and artifacts. Do not
+  dispatch the blocked Task, duplicate an active worker or blindly rerun checks.
+  Triage alone authorizes no repairs, installs, production access or lifecycle writes;
+  these retain their existing approval requirements.
+  Report exact failed check and evidence/commit attribution, affected action, safe
+  remaining work and the smallest necessary human decision. Baseline failures remain
+  failures; mandatory validation and independent final-commit review before draft PR
+  remain gates. Finish only bounded permitted diagnosis, then checkpoint/release when
+  a material decision remains; cancellation/stop is not permission for more work.
+  Preserve settled approvals and wait silently on unchanged polls.
 
 Ponytail and delegation
 - Reuse existing code, patterns, tools and dependencies before adding anything.
