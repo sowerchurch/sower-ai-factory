@@ -37,9 +37,10 @@ func inspect(pid int) (identity, error) {
 }
 
 // inspectSpawn may use the launch contract only for a child successfully
-// started by this runner with Setsid: true. If it has already exited, Darwin
-// may retain its kinfo record as a zombie while Getpgid/Getsid return ESRCH.
-// The parent-owned unreaped child and successful setsid launch prove PGID=SID=PID.
+// started by this runner with Setsid: true, and before any Wait call. Darwin
+// may drain process references before marking the retained kinfo snapshot
+// zombie, so ESRCH is valid for either group/session lookup. The parent-owned
+// unreaped child and successful setsid launch prove PGID=SID=PID.
 func inspectSpawn(pid int) (identity, error) {
 	id, e := inspectSpawnWith(pid,
 		func() (*unix.KinfoProc, error) { return unix.SysctlKinfoProc("kern.proc.pid", pid) },
@@ -61,17 +62,19 @@ func inspectSpawnWith(pid int, lookup func() (*unix.KinfoProc, error), getpgid, 
 	if e != nil {
 		return identity{}, e
 	}
+	if k == nil || k.Proc.P_pid != int32(pid) {
+		return identity{}, errors.New("process identity mismatch")
+	}
 	pg, pe := getpgid()
 	sid, se := getsid()
 	if pe == unix.ESRCH || se == unix.ESRCH {
-		// The initial kinfo snapshot may predate exit. Re-read after lookup
-		// failures before applying the launch-proven identity to a zombie.
+		// Refresh after lookup failures, but the process may still be non-zombie.
 		k, e = lookup()
 		if e != nil {
 			return identity{}, e
 		}
 	}
-	if k == nil {
+	if k == nil || k.Proc.P_pid != int32(pid) {
 		return identity{}, errors.New("process identity unavailable")
 	}
 	return spawnIdentityFromSnapshot(pid, *k, pg, sid, pe, se)
@@ -81,11 +84,7 @@ func spawnIdentityFromSnapshot(pid int, k unix.KinfoProc, pg, sid int, pe, se er
 	if k.Proc.P_pid != int32(pid) {
 		return identity{}, errors.New("process identity mismatch")
 	}
-	if pe == nil && se == nil {
-		st := k.Proc.P_starttime
-		return identity{PID: pid, Group: pg, Session: sid, Start: fmt.Sprintf("%d:%d", st.Sec, st.Usec)}, nil
-	}
-	if (pe != nil && pe != unix.ESRCH) || (se != nil && se != unix.ESRCH) || (pe == nil && pg != pid) || (se == nil && sid != pid) || (pe == nil && se == nil) || k.Proc.P_stat != 5 {
+	if (pe != nil && pe != unix.ESRCH) || (se != nil && se != unix.ESRCH) || (pe == nil && pg != pid) || (se == nil && sid != pid) {
 		return identity{}, errors.New("spawned process group/session unavailable")
 	}
 	st := k.Proc.P_starttime
