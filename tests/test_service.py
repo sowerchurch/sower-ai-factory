@@ -12,6 +12,27 @@ service = importlib.util.module_from_spec(spec); spec.loader.exec_module(service
 
 
 class ServiceTests(unittest.TestCase):
+    def test_timer_render_matches_five_minute_template(self):
+        template = (SCRIPT.parents[1] / "templates/systemd/sower-ai-factory.timer").read_text()
+        self.assertEqual(service.render_timer(), template)
+        self.assertIn("OnBootSec=300\n", template)
+        self.assertIn("OnUnitInactiveSec=300\n", template)
+
+    def test_install_upgrades_exact_legacy_timer_but_rejects_custom_timer(self):
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t); env = {"XDG_CONFIG_HOME": str(root / "config")}
+            timer = root / "config/systemd/user/sower-ai-factory.timer"
+            timer.parent.mkdir(parents=True)
+            timer.write_text(service.LEGACY_TIMER)
+            service.manage("install", root / "profile", environ=env,
+                           run=lambda *a, **k: None, geteuid=lambda: 1000)
+            self.assertEqual(timer.read_text(), service.render_timer())
+            timer.write_text(service.LEGACY_TIMER + "# operator change\n")
+            with self.assertRaises(service.ServiceError):
+                service.manage("install", root / "profile", environ=env,
+                               run=lambda *a, **k: None, geteuid=lambda: 1000)
+            self.assertEqual(timer.read_text(), service.LEGACY_TIMER + "# operator change\n")
+
     def test_unit_escaping_and_policy(self):
         text = service.render_unit("/tmp/a b%", python="/usr/bin/python3", home="/home/u")
         self.assertIn('WorkingDirectory=/tmp/a\\x20b%%/lib', text)
