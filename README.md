@@ -70,5 +70,5 @@ There is no background factory service in this release. Waiting-question polling
 
 ## References
 
-- [Architecture and trade-offs](https://github.com/gabriwl165/ai-guardrails/blob/main/projects/sowerchurch/sower-ai-factory/architecture.md)
+- [Architecture and trade-offs](https://github.com/sowerchurch/sower-ai-guardrails/blob/main/projects/sowerchurch/sower-ai-factory/architecture.md)
 - [Governing RFC 0018](https://sowerchurch.atlassian.net/wiki/spaces/Sower/pages/52559875)
