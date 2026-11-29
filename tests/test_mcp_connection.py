@@ -132,7 +132,8 @@ class WorkflowTests(unittest.TestCase):
         fake = FakeSdk({None: page(["atlassianUserInfo"])})
         try:
             with patch.object(mc, "_sdk", return_value=fake.bundle()), patch.object(mc.sys.stdin, "isatty", return_value=True):
-                asyncio.run(mc.run("auth", state))
+                with self.assertRaisesRegex(mc.MCPError, "OAuth credentials were not saved"):
+                    asyncio.run(mc.run("auth", state))
             with patch("sower_factory.mcp_connection.getpass.getpass", return_value=mc.REDIRECT_URI + "?code=code&state=state&iss=https%3A%2F%2Fauth.atlassian.com"):
                 response = asyncio.run(fake.provider[3]["callback_handler"]())
             self.assertEqual(response.iss, "https://auth.atlassian.com")
@@ -155,11 +156,12 @@ class WorkflowTests(unittest.TestCase):
         sdk[3], sdk[4], sdk[5] = fake.bundle()[3:]
         try:
             with patch.object(mc, "_sdk", return_value=tuple(sdk)), patch.object(mc.sys.stdin, "isatty", return_value=True):
-                asyncio.run(mc.run("auth", state))
-            # Provider construction succeeded with the official SDK OAuth provider;
-            # the stubbed transport made no HTTP request.
+                with self.assertRaisesRegex(mc.MCPError, "OAuth credentials were not saved"):
+                    asyncio.run(mc.run("auth", state))
+            # Construct the official provider with a stubbed MCP client;
+            # a successful tool response must not substitute for saved OAuth.
             self.assertTrue(issubclass(provider_type, object))
-            self.assertEqual(fake.call_log, [("list", None)])
+            self.assertEqual(fake.call_log, [("list", None), ("tool", "atlassianUserInfo", {})])
             self.assertTrue((state / "").is_dir())
         finally: tmp.cleanup()
 
@@ -169,13 +171,27 @@ class WorkflowTests(unittest.TestCase):
         out = io.StringIO()
         try:
             with patch.object(mc, "_sdk", return_value=fake.bundle()), contextlib.redirect_stdout(out), patch.object(mc.sys.stdin, "isatty", return_value=True):
-                asyncio.run(mc.run("auth", state))
+                with self.assertRaisesRegex(mc.MCPError, "OAuth credentials were not saved"):
+                    asyncio.run(mc.run("auth", state))
             url, metadata, _, handlers = fake.provider
             self.assertEqual(url, mc.OAUTH_RESOURCE_URL)
             self.assertEqual(metadata.scope, "read:jira:agent-interface search:jira:agent-interface read:confluence:agent-interface offline_access")
             self.assertTrue(callable(handlers["redirect_handler"]))
-            self.assertEqual(fake.call_log, [("list", None)])
+            self.assertEqual(fake.call_log, [("list", None), ("tool", "atlassianUserInfo", {})])
             self.assertNotIn("secret", out.getvalue())
+            self.assertNotIn('"status": "ok"', out.getvalue())
+        finally: tmp.cleanup()
+
+    def test_auth_public_tool_listing_without_identity_fails_not_success(self):
+        tmp, state = self.tempstate()
+        fake = FakeSdk({None: page(["otherPublicTool"])})
+        out = io.StringIO()
+        try:
+            with patch.object(mc, "_sdk", return_value=fake.bundle()), contextlib.redirect_stdout(out), patch.object(mc.sys.stdin, "isatty", return_value=True):
+                with self.assertRaisesRegex(mc.MCPError, "atlassianUserInfo tool unavailable"):
+                    asyncio.run(mc.run("auth", state))
+            self.assertEqual(fake.call_log, [("list", None)])
+            self.assertNotIn('"status": "ok"', out.getvalue())
         finally: tmp.cleanup()
 
     @unittest.skipUnless(HAS_MCP, "optional MCP SDK not installed")

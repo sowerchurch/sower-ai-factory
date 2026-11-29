@@ -178,12 +178,13 @@ async def run(command, state_dir):
                 else:
                     raise MCPError("tool-list page cap exceeded")
                 names = [tool.name for tool in tools]
-                if command == "check":
-                    if "atlassianUserInfo" not in names:
-                        raise MCPError("required read-only atlassianUserInfo tool unavailable")
-                    result = await client.call_tool("atlassianUserInfo", {})
-                    if result.is_error:
-                        raise MCPError("read-only MCP identity check failed")
+                if "atlassianUserInfo" not in names:
+                    raise MCPError("required read-only atlassianUserInfo tool unavailable")
+                result = await client.call_tool("atlassianUserInfo", {})
+                if result.is_error:
+                    raise MCPError("read-only MCP identity check failed")
+                if command == "auth" and (await store.get_tokens() is None or await store.get_client_info() is None):
+                    raise MCPError("OAuth credentials were not saved; authorization did not complete. Rerun auth interactively")
                 print(json.dumps({"status": "ok", "tools": names, "expected_account_verified": False, "dispatch_ready": False}))
     except MCPError:
         raise
