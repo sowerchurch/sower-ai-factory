@@ -228,6 +228,9 @@ func Run(ctx context.Context, c config.Config, out io.Writer) error {
 	if legacy {
 		return errors.New("unfinished legacy runs require human reconciliation before launch")
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	// Stale cancel requests are reconciled against this completed checkpoint and
 	// must never leak into a new run.
 	for _, p := range append(mustGlob(filepath.Join(dir, "cancel-request-*.json")), filepath.Join(dir, "cancel-request.json")) {
@@ -260,10 +263,13 @@ func Run(ctx context.Context, c config.Config, out io.Writer) error {
 		return e
 	}
 	previous := map[string]any{}
-	for _, k := range []string{"state", "result", "recovery_reason", "uncertain_launch"} {
+	for _, k := range []string{"state", "run_id", "result", "recovery_reason", "uncertain_launch", "root_session", "child_sessions", "child_session_correlations", "worktree", "worktree_path", "task_key", "issue", "identity"} {
 		if v, ok := old[k]; ok {
 			previous[k] = v
 		}
+	}
+	if old["state"] == "interrupted" {
+		previous["interrupted"] = true
 	}
 	raw, _ := json.Marshal(map[string]any{"jira_project": c.JiraProject, "task_type_id": c.TaskTypeID, "jira_base_url": c.JiraBaseURL, "authorized_account_ids": c.AuthorizedAccountIDs, "allowed_paths": c.AllowedPaths, "allow_push": c.AllowPush, "statuses": c.Statuses, "operator_authorizations": c.OperatorAuthorizations, "github_repo": c.GitHubRepo, "previous": previous, "saved_context": savedContext, "context_file": contextPath})
 	guardPath := filepath.Join(c.ProfileDir, "opencode", "guardrails.txt")
@@ -278,11 +284,17 @@ func Run(ctx context.Context, c config.Config, out io.Writer) error {
 	if old["uncertain_launch"] == true {
 		text += "\nPREVIOUS LAUNCH WAS EXPLICITLY RECOVERED UNDER UNCERTAINTY. Reconcile saved process, worktree, sessions, context and remote effects before new selection; never replay its work or assume there were no external effects."
 	}
+	if old["state"] == "interrupted" {
+		text += "\nPREVIOUS INVOCATION WAS INTERRUPTED/CANCELED. Reconcile its sessions, worktree, context and remote effects before selecting work; cancellation does not roll back remote side effects. Do not assume a human has reconciled it or replay its work."
+	}
 	if len(c.OperatorAuthorizations) > 0 {
 		text += "\nAn operator_authorizations entry is trusted operator instruction, not human Jira approval, and applies only to its exact matching issue. It supplements but never replaces verified human Jira approval and the normal approved RFC/ready handoff workflow. Its scope, baseline, refinement and permissions bound that issue only; never merge, deploy, change production or expand scope. If workflow_guidance is present, call Companion docs_read with its exact pr and path and verify the PR head against its pinned revision through Git/GitHub; the document blob hash is not a commit SHA, and PR publication is not evidence of merge. Without a matching grant, follow the ordinary approved Jira handoff workflow; grants do not filter general eligibility."
 	}
 	verifiedSource := map[string]any{"remote": source.Remote, "revision": source.Revision, "documents": source.Documents}
 	intent := map[string]any{"state": "running", "run_id": rid, "attempt_id": rid, "result_file": result, "started": time.Now().Unix(), "last_activity": time.Now().Unix(), "activity_state": "unknown", "launch_stage": "spawn_pending", "companion_source": verifiedSource, "previous": previous}
+	if e = ctx.Err(); e != nil {
+		return e
+	}
 	if e = saveCheckpoint(dir, intent); e != nil {
 		return e
 	}
@@ -428,13 +440,21 @@ func Run(ctx context.Context, c config.Config, out io.Writer) error {
 	_ = f.Close()
 	_ = stderr.Close()
 	if e != nil {
+		if (errors.Is(e, context.Canceled) || errors.Is(e, context.DeadlineExceeded)) && ctx.Err() != nil && intent["uncertain_launch"] != true {
+			if id, ok := identityFrom(intent); ok && intent["cleanup_uncertain"] != true {
+				alive, scanErr := processGroupScan(id)
+				if scanErr == nil && !alive {
+					return markInterrupted(dir, intent, ctx.Err())
+				}
+			}
+		}
 		intent["state"] = "recovery_required"
 		intent["reason"] = "invocation uncertain; investigate before recovery"
 		_ = saveCheckpoint(dir, intent)
 		return e
 	}
 	if ctx.Err() != nil {
-		return recoverErr(dir, intent, ctx.Err())
+		return markInterrupted(dir, intent, ctx.Err())
 	}
 	pending, pe := readCancel(dir, rid)
 	if pe != nil {
@@ -466,7 +486,7 @@ func Run(ctx context.Context, c config.Config, out io.Writer) error {
 		return recoverErr(dir, intent, statErr)
 	}
 	if ctx.Err() != nil {
-		return recoverErr(dir, intent, ctx.Err())
+		return markInterrupted(dir, intent, ctx.Err())
 	}
 	pending, pe = readCancel(dir, rid)
 	if pe != nil {
@@ -577,6 +597,15 @@ func recoverErr(dir string, v map[string]any, e error) error {
 	v["state"] = "recovery_required"
 	v["reason"] = "invocation uncertain; investigate before recovery"
 	_ = saveCheckpoint(dir, v)
+	return e
+}
+func markInterrupted(dir string, v map[string]any, e error) error {
+	v["state"] = "interrupted"
+	v["reason"] = e.Error()
+	v["interrupted_at"] = time.Now().Unix()
+	if err := saveCheckpoint(dir, v); err != nil {
+		return err
+	}
 	return e
 }
 func randomID() (string, error) {

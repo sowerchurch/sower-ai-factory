@@ -23,17 +23,6 @@ func TestHelperProcess(t *testing.T) {
 	if os.Getenv("RUNNER_HELPER") != "1" {
 		return
 	}
-	if os.Getenv("RUNNER_MODE") == "sleep" || os.Getenv("RUNNER_MODE") == "ignore" {
-		if os.Getenv("RUNNER_MODE") == "ignore" {
-			signal.Ignore(syscall.SIGTERM)
-			child := exec.Command("sh", "-c", "trap '' TERM; sleep 30")
-			_ = child.Start()
-			time.Sleep(30 * time.Second)
-		} else {
-			time.Sleep(30 * time.Second)
-		}
-		os.Exit(0)
-	}
 	args := os.Args
 	idx := 0
 	for i, a := range args {
@@ -46,11 +35,28 @@ func TestHelperProcess(t *testing.T) {
 		os.Exit(9)
 	}
 	p := args[len(args)-1]
+	if os.Getenv("RUNNER_MODE") == "sleep" || os.Getenv("RUNNER_MODE") == "capture-sleep" || os.Getenv("RUNNER_MODE") == "ignore" {
+		if os.Getenv("RUNNER_MODE") == "capture-sleep" {
+			_ = os.WriteFile(os.Getenv("RUNNER_PROMPT_FILE"), []byte(p), 0600)
+		}
+		if os.Getenv("RUNNER_MODE") == "ignore" {
+			signal.Ignore(syscall.SIGTERM)
+			child := exec.Command("sh", "-c", "trap '' TERM; sleep 30")
+			_ = child.Start()
+			time.Sleep(30 * time.Second)
+		} else {
+			time.Sleep(30 * time.Second)
+		}
+		os.Exit(0)
+	}
 	rid := strings.Split(strings.Split(p, "run_id=")[1], ";")[0]
 	d := map[string]any{"version": 1, "run_id": rid, "outcome": "idle", "task": nil, "checkpoint": "ok"}
 	b, _ := json.Marshal(d)
 	ev := map[string]any{"type": "text", "part": map[string]any{"type": "text", "text": string(b)}}
 	mode := os.Getenv("RUNNER_MODE")
+	if mode == "capture" {
+		_ = os.WriteFile(os.Getenv("RUNNER_PROMPT_FILE"), []byte(p), 0600)
+	}
 	if mode == "stream" || mode == "immediate" {
 		_, _ = fmt.Fprintln(os.Stderr, "diagnostic is deliberately not JSON")
 		_, _ = os.Stdout.Write([]byte(`{"type":"tool_use","sessionID":"root-stream","part":{"type":"tool","tool":"read"}}` + "\n"))
@@ -163,7 +169,7 @@ func runtimeFixture(t *testing.T, mode string) (config.Config, string) {
 		t.Fatal(e)
 	}
 	op := filepath.Join(root, "opencode")
-	script := "#!/bin/sh\nexport RUNNER_HELPER=1 RUNNER_MODE='" + mode + "'\nexec \"" + helper + "\" -test.run=TestHelperProcess -- \"$@\"\n"
+	script := "#!/bin/sh\nexport RUNNER_HELPER=1 RUNNER_MODE='" + mode + "' RUNNER_PROMPT_FILE='" + filepath.Join(state, "captured-prompt") + "'\nexec \"" + helper + "\" -test.run=TestHelperProcess -- \"$@\"\n"
 	_ = os.WriteFile(op, []byte(script), 0700)
 	c := config.Config{Version: 1, Enabled: true, AutoApprove: true, AuthorizedAccountIDs: []string{"human"}, ProjectDir: project, ProfileDir: profile, StateDir: state, MaxRuntimeSeconds: 2, OpenCodeBin: op, JiraProject: "SOW", TaskTypeID: "10003", JiraBaseURL: "https://jira.invalid", AllowedPaths: []string{"apps/api-v2"}}
 	return c, root
@@ -224,6 +230,111 @@ func TestRunFakeHelperResultModes(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestRunPreCanceledDoesNotLaunch(t *testing.T) {
+	c, _ := runtimeFixture(t, "idle")
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := Run(ctx, c, io.Discard); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Run error = %v, want context.Canceled", err)
+	}
+	cp, err := Status(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cp["state"] == "running" || cp["state"] == "recovery_required" || cp["run_id"] != nil {
+		t.Fatalf("pre-canceled run persisted launch state: %#v", cp)
+	}
+}
+
+func TestInterruptedCheckpointIsRetryable(t *testing.T) {
+	c, _ := runtimeFixture(t, "idle")
+	if err := saveCheckpoint(c.StateDir, map[string]any{"state": "interrupted", "run_id": "prior", "result": map[string]any{"outcome": "unknown"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := Run(context.Background(), c, io.Discard); err != nil {
+		t.Fatalf("retry after verified interruption: %v", err)
+	}
+	cp, err := Status(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cp["state"] != "idle" {
+		t.Fatalf("retry state = %v, want idle", cp["state"])
+	}
+}
+
+func TestCanceledRunPersistsAndRetriesWithReconciliationPrompt(t *testing.T) {
+	c, _ := runtimeFixture(t, "capture-sleep")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- Run(ctx, c, io.Discard) }()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		cp, err := Status(c)
+		if err == nil && cp["launch_stage"] == "identity_recorded" {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	cp, err := Status(c)
+	if err != nil || cp["launch_stage"] != "identity_recorded" {
+		t.Fatalf("worker identity was not recorded: cp=%v err=%v", cp, err)
+	}
+	cancel()
+	if err = <-done; !errors.Is(err, context.Canceled) {
+		t.Fatalf("Run error = %v, want canceled", err)
+	}
+	cp, err = Status(c)
+	if err != nil || cp["state"] != "interrupted" {
+		t.Fatalf("checkpoint = %v, err=%v; want interrupted", cp, err)
+	}
+	priorRunID := cp["run_id"].(string)
+	if err = os.WriteFile(c.OpenCodeBin, []byte("#!/bin/sh\nexport RUNNER_HELPER=1 RUNNER_MODE=capture RUNNER_PROMPT_FILE='"+filepath.Join(c.StateDir, "captured-prompt")+"'\nexec \""+os.Args[0]+"\" -test.run=TestHelperProcess -- \"$@\"\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	// The helper emits valid idle output on the retry; capture its prompt separately.
+	if err = Run(context.Background(), c, io.Discard); err != nil {
+		t.Fatalf("retry failed: %v", err)
+	}
+	prompt, err := os.ReadFile(filepath.Join(c.StateDir, "captured-prompt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(prompt), "Reconcile its sessions, worktree, context and remote effects") || !strings.Contains(string(prompt), `"run_id":"`+priorRunID+`"`) {
+		t.Fatalf("retry prompt lacks reconciliation/prior identity: %s", prompt)
+	}
+}
+
+func TestCanceledRunWithUncertainGroupScanRequiresRecovery(t *testing.T) {
+	c, _ := runtimeFixture(t, "sleep")
+	scan := processGroupScan
+	defer func() { processGroupScan = scan }()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- Run(ctx, c, io.Discard) }()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		cp, err := Status(c)
+		if err == nil && cp["launch_stage"] == "identity_recorded" {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	processGroupScan = func(identity) (bool, error) { return false, errors.New("injected uncertain group scan") }
+	cancel()
+	<-done
+	processGroupScan = scan
+	cp, err := Status(c)
+	if err != nil || cp["state"] != "recovery_required" {
+		t.Fatalf("checkpoint = %v, err=%v; want recovery_required", cp, err)
+	}
+	if err = Run(context.Background(), c, io.Discard); err == nil {
+		t.Fatal("retry unexpectedly passed uncertain cleanup checkpoint")
 	}
 }
 

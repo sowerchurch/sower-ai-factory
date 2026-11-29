@@ -211,6 +211,8 @@ Detection covers only that conventional directory, not every possible scheduler.
 
 The runner persists intent before starting OpenCode. Failures, missing/malformed results and interrupted execution can require investigation; a zero process exit is not proof of task completion. An uncertain invocation is not silently relaunched.
 
+After Ctrl-C, you can run `run-once` again without manual recovery when the runner verifies that its worker group stopped. The next invocation receives the interrupted context and must reconcile prior work and remote effects before selecting work. Uncertain cleanup, crashes, and existing `recovery_required` checkpoints still require investigation and `recover`; cancellation does not undo external actions.
+
 ```sh
 sower-factory status --json
 sower-factory cancel SOW-123
