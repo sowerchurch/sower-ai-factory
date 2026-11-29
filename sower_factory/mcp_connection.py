@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import getpass
+from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import os
 import stat
@@ -11,6 +11,7 @@ import sys
 import tempfile
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
+import webbrowser
 
 SERVER_URL = "https://mcp.atlassian.com/v2/mcp?tools=all"
 # The SDK uses this URL as OAuth's RFC 8707 resource/audience. Keep the
@@ -20,6 +21,11 @@ MAX_PAGES = 20
 MAX_TOOLS = 500
 CHECK_TIMEOUT_SECONDS = 120
 REDIRECT_URI = "http://localhost:8765/callback"
+REQUESTED_SCOPES = (
+    "read:me read:account offline_access "
+    "read:jira:agent-interface search:jira:agent-interface write:jira:agent-interface "
+    "read:confluence:agent-interface"
+)
 
 
 class MCPError(RuntimeError):
@@ -134,9 +140,26 @@ def _cursor(result):
     return getattr(result, "next_cursor", None)
 
 
+def _limited_auth(provider, httpx):
+    """Keep Atlassian's advertised catalog from becoming an all-product grant."""
+    class LimitedAuth(httpx.Auth):
+        async def async_auth_flow(self, request):
+            flow = provider.async_auth_flow(request)
+            try:
+                outgoing = await anext(flow)
+                while True:
+                    response = yield outgoing
+                    if response.status_code == 401 and "scope=" not in response.headers.get("WWW-Authenticate", ""):
+                        response.headers["WWW-Authenticate"] += f', scope="{REQUESTED_SCOPES}"'
+                    outgoing = await flow.asend(response)
+            except StopAsyncIteration:
+                return
+            finally:
+                await flow.aclose()
+    return LimitedAuth()
+
+
 async def run(command, state_dir):
-    if command == "auth" and not sys.stdin.isatty():
-        raise MCPError("auth requires a terminal; rerun interactively")
     store = SafeStore(state_dir)
     if command == "check" and (await store.get_tokens() is None or await store.get_client_info() is None):
         raise MCPError("No saved OAuth credentials; run auth explicitly")
@@ -145,10 +168,29 @@ async def run(command, state_dir):
     async def redirect(url):
         if command != "auth": raise MCPError("Interactive authorization disabled")
         print("Open this authorization URL in your browser:\n" + url, flush=True)
+        webbrowser.open(url)
 
     async def callback():
         if command != "auth": raise MCPError("Interactive authorization disabled")
-        pasted = getpass.getpass("Paste the complete redirected localhost URL (hidden): ").strip()
+        class Handler(BaseHTTPRequestHandler):
+            result = None
+            def do_GET(self):
+                Handler.result = self.path
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain; charset=utf-8")
+                self.end_headers()
+                self.wfile.write(b"Authorization received. You can close this tab.")
+            def log_message(self, *_):
+                pass
+        def receive():
+            server = HTTPServer(("127.0.0.1", 8765), Handler)
+            server.timeout = 300
+            server.handle_request()
+            server.server_close()
+            if Handler.result is None:
+                raise MCPError("authorization callback timed out")
+            return REDIRECT_URI + Handler.result.removeprefix("/callback")
+        pasted = await asyncio.to_thread(receive)
         parsed = urlparse(pasted)
         expected = urlparse(REDIRECT_URI)
         if (parsed.scheme, parsed.hostname, parsed.port, parsed.path) != (expected.scheme, expected.hostname, expected.port, expected.path):
@@ -160,10 +202,11 @@ async def run(command, state_dir):
 
     metadata = Metadata(redirect_uris=[REDIRECT_URI], client_name="Sower Factory MCP smoke test",
                         token_endpoint_auth_method="none",
-                        scope="read:jira:agent-interface search:jira:agent-interface read:confluence:agent-interface offline_access")
+                        scope=REQUESTED_SCOPES)
     provider = OAuthProvider(OAUTH_RESOURCE_URL, metadata, store, redirect_handler=redirect, callback_handler=callback)
     try:
-        async with asyncio.timeout(CHECK_TIMEOUT_SECONDS if command == "check" else 600), httpx.AsyncClient(auth=provider, timeout=20.0) as http_client:
+        async with asyncio.timeout(CHECK_TIMEOUT_SECONDS if command == "check" else 600), httpx.AsyncClient(
+                auth=_limited_auth(provider, httpx), timeout=20.0) as http_client:
             transport = streamable(SERVER_URL, http_client=http_client)
             async with Client(transport, read_timeout_seconds=30) as client:
                 tools, cursor, seen = [], None, set()

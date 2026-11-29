@@ -90,7 +90,7 @@ class FakeSdk:
             async def __aexit__(self, *args): pass
         def stream(url, *, http_client):
             return FakeSdk.Manager(object())
-        return Provider, lambda **kwargs: SimpleNamespace(**kwargs), lambda **kwargs: SimpleNamespace(**kwargs), stream, Client, SimpleNamespace(AsyncClient=Http)
+        return Provider, lambda **kwargs: SimpleNamespace(**kwargs), lambda **kwargs: SimpleNamespace(**kwargs), stream, Client, SimpleNamespace(Auth=object, AsyncClient=Http)
 
 
 def page(names, cursor=None):
@@ -110,16 +110,6 @@ class WorkflowTests(unittest.TestCase):
                     asyncio.run(mc.run("check", state))
         finally: tmp.cleanup()
 
-    def test_auth_requires_terminal_before_sdk_or_registration(self):
-        tmp, state = self.tempstate()
-        try:
-            with patch.object(mc.sys.stdin, "isatty", return_value=False), patch.object(mc, "_sdk") as sdk:
-                with self.assertRaisesRegex(mc.MCPError, "requires a terminal"):
-                    asyncio.run(mc.run("auth", state))
-                sdk.assert_not_called()
-                self.assertFalse(state.exists())
-        finally: tmp.cleanup()
-
     def test_main_redacts_untrusted_exception_details(self):
         for exc in (ValueError("sensitive-token"), RuntimeError("sensitive-token")):
             err = io.StringIO()
@@ -131,10 +121,10 @@ class WorkflowTests(unittest.TestCase):
         tmp, state = self.tempstate()
         fake = FakeSdk({None: page(["atlassianUserInfo"])})
         try:
-            with patch.object(mc, "_sdk", return_value=fake.bundle()), patch.object(mc.sys.stdin, "isatty", return_value=True):
+            with patch.object(mc, "_sdk", return_value=fake.bundle()):
                 with self.assertRaisesRegex(mc.MCPError, "OAuth credentials were not saved"):
                     asyncio.run(mc.run("auth", state))
-            with patch("sower_factory.mcp_connection.getpass.getpass", return_value=mc.REDIRECT_URI + "?code=code&state=state&iss=https%3A%2F%2Fauth.atlassian.com"):
+            with patch.object(mc.asyncio, "to_thread", return_value=mc.REDIRECT_URI + "?code=code&state=state&iss=https%3A%2F%2Fauth.atlassian.com"):
                 response = asyncio.run(fake.provider[3]["callback_handler"]())
             self.assertEqual(response.iss, "https://auth.atlassian.com")
         finally: tmp.cleanup()
@@ -155,7 +145,7 @@ class WorkflowTests(unittest.TestCase):
         fake = FakeSdk({None: page(["atlassianUserInfo"])})
         sdk[3], sdk[4], sdk[5] = fake.bundle()[3:]
         try:
-            with patch.object(mc, "_sdk", return_value=tuple(sdk)), patch.object(mc.sys.stdin, "isatty", return_value=True):
+            with patch.object(mc, "_sdk", return_value=tuple(sdk)):
                 with self.assertRaisesRegex(mc.MCPError, "OAuth credentials were not saved"):
                     asyncio.run(mc.run("auth", state))
             # Construct the official provider with a stubbed MCP client;
@@ -170,12 +160,12 @@ class WorkflowTests(unittest.TestCase):
         fake = FakeSdk({None: page(["atlassianUserInfo"])})
         out = io.StringIO()
         try:
-            with patch.object(mc, "_sdk", return_value=fake.bundle()), contextlib.redirect_stdout(out), patch.object(mc.sys.stdin, "isatty", return_value=True):
+            with patch.object(mc, "_sdk", return_value=fake.bundle()), contextlib.redirect_stdout(out):
                 with self.assertRaisesRegex(mc.MCPError, "OAuth credentials were not saved"):
                     asyncio.run(mc.run("auth", state))
             url, metadata, _, handlers = fake.provider
             self.assertEqual(url, mc.OAUTH_RESOURCE_URL)
-            self.assertEqual(metadata.scope, "read:jira:agent-interface search:jira:agent-interface read:confluence:agent-interface offline_access")
+            self.assertEqual(metadata.scope, mc.REQUESTED_SCOPES)
             self.assertTrue(callable(handlers["redirect_handler"]))
             self.assertEqual(fake.call_log, [("list", None), ("tool", "atlassianUserInfo", {})])
             self.assertNotIn("secret", out.getvalue())
@@ -187,12 +177,32 @@ class WorkflowTests(unittest.TestCase):
         fake = FakeSdk({None: page(["otherPublicTool"])})
         out = io.StringIO()
         try:
-            with patch.object(mc, "_sdk", return_value=fake.bundle()), contextlib.redirect_stdout(out), patch.object(mc.sys.stdin, "isatty", return_value=True):
+            with patch.object(mc, "_sdk", return_value=fake.bundle()), contextlib.redirect_stdout(out):
                 with self.assertRaisesRegex(mc.MCPError, "atlassianUserInfo tool unavailable"):
                     asyncio.run(mc.run("auth", state))
             self.assertEqual(fake.call_log, [("list", None)])
             self.assertNotIn('"status": "ok"', out.getvalue())
         finally: tmp.cleanup()
+
+    def test_limited_auth_adds_only_requested_scope_to_challenge(self):
+        class Provider:
+            seen = None
+            async def async_auth_flow(self, request):
+                response = yield request
+                self.seen = response.headers["WWW-Authenticate"]
+        async def exercise():
+            provider = Provider()
+            auth = mc._limited_auth(provider, SimpleNamespace(Auth=object))
+            flow = auth.async_auth_flow(SimpleNamespace())
+            await anext(flow)
+            response = SimpleNamespace(status_code=401, headers={"WWW-Authenticate": 'Bearer resource_metadata="https://example.invalid"'})
+            with self.assertRaises(StopAsyncIteration):
+                await flow.asend(response)
+            return provider.seen
+        seen = asyncio.run(exercise())
+        self.assertIn(f'scope="{mc.REQUESTED_SCOPES}"', seen)
+        self.assertNotIn("delete:jira", seen)
+        self.assertNotIn("manage:jira", seen)
 
     @unittest.skipUnless(HAS_MCP, "optional MCP SDK not installed")
     def test_check_lists_pages_and_executes_only_identity_read(self):
@@ -276,7 +286,7 @@ class WorkflowTests(unittest.TestCase):
 
         actual = list(mc._sdk())
         actual_httpx = actual[-1]
-        actual[-1] = SimpleNamespace(AsyncClient=lambda **kwargs: actual_httpx.AsyncClient(
+        actual[-1] = SimpleNamespace(Auth=actual_httpx.Auth, AsyncClient=lambda **kwargs: actual_httpx.AsyncClient(
             transport=actual_httpx.MockTransport(handler), **kwargs))
         stdout = io.StringIO()
         try:
@@ -313,7 +323,7 @@ class WorkflowTests(unittest.TestCase):
 
         actual = list(mc._sdk())
         actual_httpx = actual[-1]
-        actual[-1] = SimpleNamespace(AsyncClient=lambda **kwargs: actual_httpx.AsyncClient(
+        actual[-1] = SimpleNamespace(Auth=actual_httpx.Auth, AsyncClient=lambda **kwargs: actual_httpx.AsyncClient(
             transport=actual_httpx.MockTransport(stalled), **kwargs))
         try:
             with patch.object(mc, "_sdk", return_value=tuple(actual)), patch.object(mc, "CHECK_TIMEOUT_SECONDS", 0.05):
