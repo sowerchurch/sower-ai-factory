@@ -1,30 +1,91 @@
 # Sower AI Factory
 
-A standalone Go CLI that asks **OpenCode to poll Jira through your existing Atlassian MCP**. No Python, Jira REST client, API token or separate bot account is required. Linux and macOS are supported on AMD64 and ARM64; Windows is not supported.
+A supervised AI delivery runner written in Go. It launches **OpenCode** to find
+approved Jira Tasks, read their Confluence RFCs through your existing Atlassian
+MCP connection, and produce validated delivery artifacts. Python, Jira REST
+credentials, API tokens, and separate bot accounts are not required.
 
-Installation does **not** start execution. There is no mandatory daemon, systemd service or OS scheduler. Local locks prevent overlapping invocations, and durable state blocks automatic replay after uncertain execution.
+Linux and macOS are supported on x86-64 and ARM64. Windows is not supported.
+Installation never starts execution: every run is explicit unless you configure
+your own scheduler.
 
-## Install or upgrade the CLI
+## How it works
 
-Download the installer, inspect it, then run it as your normal user—not with `sudo`:
+```mermaid
+flowchart LR
+    Human["Human approves a Jira Task"]
+    Scheduler["Operator or scheduler"]
+    Factory["sower-factory<br/>local supervision and recovery"]
+    State[("SQLite run state")]
+    OpenCode["OpenCode<br/>reasoning and implementation"]
+    MCP["Authenticated Atlassian MCP"]
+    Jira["Jira"]
+    Confluence["Confluence"]
+    Git["Worktree / GitHub"]
+
+    Human --> Jira
+    Scheduler -->|run-once| Factory
+    Factory <--> State
+    Factory -->|bounded process| OpenCode
+    OpenCode <--> MCP
+    MCP <--> Jira
+    MCP <--> Confluence
+    OpenCode <--> Git
+```
+
+The boundary is deliberate: the CLI owns local locking, process limits,
+checkpoints, cancellation, and recovery. OpenCode alone interprets delivery
+policy and accesses Jira or Confluence through Atlassian MCP. The CLI is not a
+Jira REST client and does not hold a second Atlassian login.
+
+## Install on Linux or macOS
+
+Prebuilt binaries require no Go toolchain or root access. The installer needs
+`curl`, `tar`, and `sha256sum` on Linux or `shasum` on macOS.
+
+Download and install the latest release as your normal user:
 
 ```sh
-curl --fail --location --proto '=https' --proto-redir '=https' \
+curl --fail --show-error --location --proto '=https' --proto-redir '=https' \
   https://github.com/sowerchurch/sower-ai-factory/releases/latest/download/setup.sh \
-  -o setup.sh
-less setup.sh
-sh setup.sh
+  --output setup.sh &&
+  sh setup.sh
+```
+
+To inspect the installer first, run only the `curl` command, review
+`setup.sh`, then run `sh setup.sh`. By default it verifies the release checksum
+and archive contents before atomically installing only `sower-factory` into
+`$HOME/.local/bin`. It does not invoke `sudo`, edit shell configuration, create a
+profile, install Companion, or launch OpenCode.
+
+If the default directory is not already on your `PATH`:
+
+```sh
 export PATH="$HOME/.local/bin:$PATH"
 sower-factory --version
 ```
 
-The installer requires `curl`, `tar`, and `sha256sum` (Linux) or `shasum` (macOS). It selects the native archive, verifies its SHA-256 checksum and contents, then atomically installs only `sower-factory` into `~/.local/bin`. It does not configure a profile, install Companion or invoke OpenCode. No Go compiler or Python is needed to install the release binary.
+Re-run the download-and-install command to upgrade. To use a custom binary
+directory or install a retained build from [Releases](https://github.com/sowerchurch/sower-ai-factory/releases):
 
-Re-run the installer to upgrade to the latest published build. To pin a release, use `sh setup.sh --version build-<full40hexsha>`, replacing the placeholder with the full commit SHA. `INSTALL_DIR=/absolute/bin/path sh setup.sh` changes the **binary destination**.
+```sh
+INSTALL_DIR="$HOME/bin" sh setup.sh
+sh setup.sh --version 'build-<full-commit-SHA>'
+```
 
-Every successful push to `main` publishes a `build-<full40hexsha>` release and marks it latest after native tests and bundle verification pass. Each release contains four platform archives, `setup.sh`, and `SHA256SUMS`. A merge alone does not mean the release is already available; check [Actions](https://github.com/sowerchurch/sower-ai-factory/actions) and [Releases](https://github.com/sowerchurch/sower-ai-factory/releases).
+Replace the placeholder with an actual full commit SHA. To uninstall the
+default binary:
 
-## Configure a profile
+```sh
+rm -- "$HOME/.local/bin/sower-factory"
+```
+
+Every successful push to `main` publishes a `build-<full40hexsha>` release and
+marks it latest after native tests and bundle verification pass. A merge alone
+does not mean the release is available; check [Actions](https://github.com/sowerchurch/sower-ai-factory/actions)
+and [Releases](https://github.com/sowerchurch/sower-ai-factory/releases).
+
+## Set up a profile
 
 Runtime/setup prerequisites: Git, OpenCode with model access, Companion, and access to the private `sowerchurch/sower-ai-guardrails` repository. Your normal OpenCode configuration must have authenticated Atlassian MCP access. Setup uses an available Companion executable; it does not bootstrap Companion through Go.
 
@@ -85,6 +146,28 @@ sower-factory logs --stderr
 `watch` observes state; it is not a polling scheduler. `logs` shows structured events, while `--stderr` selects diagnostics. Polling consumes model tokens even if no Task is ready.
 
 For recurring execution, choose your own scheduler and invoke `run-once` with the same profile and authenticated user environment. Linux setup includes optional systemd artifacts inside the profile, but never activates them. No scheduler is required on either platform; missed invocations are not automatically replayed by the CLI.
+
+## Commands
+
+```sh
+sower-factory install [--project-dir DIR] [--account-id ID] [--enable]
+sower-factory check                     # Validate managed profile files offline
+sower-factory doctor [--json]           # Check local runtime readiness
+sower-factory run-once                  # Run one bounded polling/dispatch attempt
+sower-factory status [--json]           # Inspect the latest durable state
+sower-factory watch                     # Observe state changes; does not dispatch
+sower-factory logs [--follow] [--stderr]
+sower-factory cancel ISSUE              # Request cancellation by Task or run:ID
+sower-factory recover ISSUE --reason TEXT
+sower-factory --help
+sower-factory --version
+```
+
+Profile commands accept `--profile DIR`. Runtime commands also accept
+`--config FILE`; if both are supplied, the config must be inside the profile.
+`doctor` is intentionally offline and treats unknown readiness checks as
+unhealthy. `recover` records that a human investigated an uncertain run; it is
+not a shortcut for marking work successful.
 
 ## Migrate from the Python/systemd installation
 
