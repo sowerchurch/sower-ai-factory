@@ -191,7 +191,22 @@ on stdout; inspect full events with `logs` in another terminal.
 
 `watch` observes state; it is not a polling scheduler. `logs` shows structured events, while `--stderr` selects diagnostics. Polling consumes model tokens even if no Task is ready.
 
-For recurring execution, choose your own scheduler and invoke `run-once` with the same profile and authenticated user environment. Linux setup includes optional systemd artifacts inside the profile, but never activates them. No scheduler is required on either platform; missed invocations are not automatically replayed by the CLI.
+### Background execution on Linux
+
+After installing and configuring your profile, manage recurring execution with:
+
+```sh
+sower-factory background enable
+sower-factory background status
+sower-factory background disable
+# Custom profile: append --profile /path/to/profile
+```
+
+`enable` activates the existing systemd user timer. It schedules `run-once` roughly 15 minutes after each invocation finishes; it does not approve Tasks or grant automatic-tool consent. Only one profile can own the background units per user. `disable` stops future scheduled invocations without terminating a run already in progress.
+
+The systemd user manager needs access to OpenCode and the same authenticated environment as your terminal; local readiness checks do not prove model or MCP authentication. To diagnose service startup errors, use `journalctl --user -u sower-ai-factory.service`. These commands do not configure execution after logout or copy credentials.
+
+Installation still never activates a scheduler. On other platforms, choose your own scheduler and invoke `run-once` with the same profile and authenticated environment. Missed invocations are not automatically replayed by the CLI.
 
 ## Commands
 
@@ -201,6 +216,9 @@ sower-factory start [--project-dir DIR] [--account-id ID] [--enable]
 sower-factory check                     # Validate managed profile files offline
 sower-factory doctor [--json]           # Check local runtime readiness
 sower-factory run-once                  # Run one bounded polling/dispatch attempt
+sower-factory background enable         # Enable recurring execution (Linux systemd)
+sower-factory background disable        # Stop scheduling; leave active work alone
+sower-factory background status         # Inspect the systemd timer and service
 sower-factory status [--json]           # Inspect the latest durable state
 sower-factory watch                     # Observe state changes; does not dispatch
 sower-factory logs [--follow] [--stderr]
@@ -212,7 +230,7 @@ sower-factory --version
 
 Profile commands accept `--profile DIR`. Runtime commands also accept
 `--config FILE`; if both are supplied, the config must be inside the profile.
-Like `install` and `check`, `start` uses `--profile` rather than `--config`.
+Like `install` and `check`, `start` and `background` use `--profile` rather than `--config`.
 `doctor` is intentionally offline and treats unknown readiness checks as
 unhealthy. `recover` records that a human investigated an uncertain run; it is
 not a shortcut for marking work successful.

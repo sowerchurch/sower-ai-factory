@@ -6,8 +6,11 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"syscall"
 
 	"github.com/sowerchurch/sower-ai-factory/internal/config"
@@ -17,6 +20,9 @@ import (
 
 var startDoctor = runner.Doctor
 var startRun = runner.Run
+var backgroundGOOS = runtime.GOOS
+var backgroundDoctor = runner.Doctor
+var backgroundSystemctl = func(args ...string) ([]byte, error) { return exec.Command("systemctl", args...).CombinedOutput() }
 
 func builtinCommands() []command {
 	return []command{
@@ -36,6 +42,7 @@ func builtinCommands() []command {
 		{name: CommandDoctor, usage: "[flags] [--json]", profile: true, runtime: true, configure: jsonFlag, run: doctor},
 		{name: CommandRunOnce, usage: "[flags]", profile: true, runtime: true, run: runOnce},
 		{name: CommandStatus, usage: "[flags] [--json]", profile: true, runtime: true, configure: jsonFlag, run: status},
+		{name: CommandBackground, usage: "enable|disable|status [--profile DIR]", profile: true, positional: true, validate: validateBackground, run: background},
 		{name: CommandWatch, usage: "[flags]", profile: true, runtime: true, run: watch},
 		{name: CommandLogs, usage: "[flags] [--follow] [--stderr]", profile: true, runtime: true, configure: func(fs *flag.FlagSet, i *invocation) {
 			fs.BoolVar(&i.follow, "follow", false, "follow current log")
@@ -103,6 +110,183 @@ func validateRecover(i *invocation, args []string) error {
 	if i.issue == "" || i.reason == "" || len(args) > 1 {
 		return errors.New("recover requires an issue identifier and --reason")
 	}
+	return nil
+}
+
+func validateBackground(i *invocation, args []string) error {
+	if len(args) != 1 {
+		return errors.New("background requires enable, disable, or status")
+	}
+	switch args[0] {
+	case "enable", "disable", "status":
+		i.backgroundAction = args[0]
+	default:
+		return errors.New("background requires enable, disable, or status")
+	}
+	return nil
+}
+
+func background(i *invocation) error {
+	if backgroundGOOS != "linux" {
+		return errors.New("background scheduling is supported only on Linux with user systemd")
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return err
+	}
+	base := os.Getenv("XDG_CONFIG_HOME")
+	if base == "" {
+		base = filepath.Join(home, ".config")
+	}
+	unitDir := filepath.Join(base, "systemd", "user")
+	timer := filepath.Join(unitDir, "sower-ai-factory.timer")
+	service := filepath.Join(unitDir, "sower-ai-factory.service")
+	profile, err := filepath.Abs(i.profile)
+	if err != nil {
+		return err
+	}
+	installedService := filepath.Join(profile, "systemd", "sower-ai-factory.service")
+	installedTimer := filepath.Join(profile, "systemd", "sower-ai-factory.timer")
+	serviceData, err := os.ReadFile(installedService)
+	if err != nil && i.backgroundAction == "enable" {
+		return fmt.Errorf("installed service unit unavailable: %w", err)
+	}
+	timerData, timerErr := os.ReadFile(installedTimer)
+	if timerErr != nil && i.backgroundAction == "enable" {
+		return fmt.Errorf("installed timer unit unavailable: %w", timerErr)
+	}
+	ownership := func(path string, expected []byte) (bool, error) {
+		st, e := os.Lstat(path)
+		if os.IsNotExist(e) {
+			return false, nil
+		}
+		if e != nil {
+			return false, e
+		}
+		if !st.Mode().IsRegular() {
+			return false, fmt.Errorf("unit path %s is not a regular file; refusing foreign symlink or file", path)
+		}
+		b, e := os.ReadFile(path)
+		if e != nil {
+			return false, e
+		}
+		if string(b) != string(expected) {
+			return false, fmt.Errorf("unit conflict at %s; refusing foreign or different-profile unit", path)
+		}
+		return true, nil
+	}
+	if i.backgroundAction == "status" {
+		for n, p := range []string{service, timer} {
+			expected := serviceData
+			if n == 1 {
+				expected = timerData
+			}
+			if expected == nil {
+				fmt.Fprintf(i.out, "%s ownership: profile units unavailable\n", filepath.Base(p))
+				continue
+			}
+			ok, e := ownership(p, expected)
+			if e != nil {
+				fmt.Fprintf(i.out, "%s ownership: conflict (%v)\n", filepath.Base(p), e)
+			} else if ok {
+				fmt.Fprintf(i.out, "%s ownership: selected profile\n", filepath.Base(p))
+			} else {
+				fmt.Fprintf(i.out, "%s ownership: not installed for selected profile\n", filepath.Base(p))
+			}
+		}
+		for _, unit := range []string{"sower-ai-factory.timer", "sower-ai-factory.service"} {
+			out, e := backgroundSystemctl("--user", "show", unit, "--property=LoadState,ActiveState,SubState,UnitFileState,NextElapseUSecRealtime")
+			if e != nil {
+				return fmt.Errorf("systemctl status %s failed: %w: %s", unit, e, strings.TrimSpace(string(out)))
+			}
+			fmt.Fprintf(i.out, "%s: %s\n", unit, strings.TrimSpace(string(out)))
+		}
+		return nil
+	}
+	if i.backgroundAction == "disable" {
+		for n, p := range []string{service, timer} {
+			expected := serviceData
+			if n == 1 {
+				expected = timerData
+			}
+			if expected == nil {
+				return errors.New("cannot verify selected profile ownership; refusing to disable shared timer")
+			}
+			owned, e := ownership(p, expected)
+			if e != nil {
+				return e
+			}
+			if !owned {
+				return fmt.Errorf("%s is not installed for selected profile; refusing to disable shared timer", filepath.Base(p))
+			}
+		}
+		out, e := backgroundSystemctl("--user", "disable", "--now", "sower-ai-factory.timer")
+		if e != nil {
+			return fmt.Errorf("systemctl disable failed (units may remain active): %w: %s", e, strings.TrimSpace(string(out)))
+		}
+		fmt.Fprintln(i.out, "Background timer disabled.")
+		return nil
+	}
+	if err := setup.Check(i.profile); err != nil {
+		return fmt.Errorf("profile is not installed and ready: %w", err)
+	}
+	cfg, err := config.Load(filepath.Join(i.profile, "factory", "runtime.json"))
+	if err != nil {
+		return err
+	}
+	if err = cfg.Validate(false); err != nil {
+		return err
+	}
+	if !cfg.Enabled || !cfg.AutoApprove {
+		return errors.New("automatic tools are disabled; background enable does not grant consent (use install/start --enable explicitly)")
+	}
+	report, healthy := backgroundDoctor(cfg)
+	if !healthy {
+		return fmt.Errorf("doctor found issues; background timer was not enabled: %v", report)
+	}
+	// Preflight the pair before publishing either unit.
+	serviceExists, err := ownership(service, serviceData)
+	if err != nil {
+		return err
+	}
+	timerExists, err := ownership(timer, timerData)
+	if err != nil {
+		return err
+	}
+	if err = os.MkdirAll(unitDir, 0700); err != nil {
+		return err
+	}
+	for _, pair := range []struct {
+		path   string
+		data   []byte
+		exists bool
+	}{{service, serviceData, serviceExists}, {timer, timerData, timerExists}} {
+		if pair.exists {
+			continue
+		}
+		f, e := os.OpenFile(pair.path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+		if e != nil {
+			return fmt.Errorf("install unit %s (activation may be partial): %w", filepath.Base(pair.path), e)
+		}
+		_, e = f.Write(pair.data)
+		if e == nil {
+			e = f.Sync()
+		}
+		ce := f.Close()
+		if e == nil {
+			e = ce
+		}
+		if e != nil {
+			return fmt.Errorf("write unit %s: %w", filepath.Base(pair.path), e)
+		}
+	}
+	for _, args := range [][]string{{"--user", "daemon-reload"}, {"--user", "enable", "--now", "sower-ai-factory.timer"}} {
+		out, e := backgroundSystemctl(args...)
+		if e != nil {
+			return fmt.Errorf("systemctl %s failed; activation may be partial: %w: %s", strings.Join(args[1:], " "), e, strings.TrimSpace(string(out)))
+		}
+	}
+	fmt.Fprintln(i.out, "Background timer enabled (15-minute cadence).")
 	return nil
 }
 

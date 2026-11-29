@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -135,7 +136,7 @@ func TestRegistryExtension(t *testing.T) {
 func TestBuiltinRegistryCoverageAndAliases(t *testing.T) {
 	want := map[Command]bool{
 		CommandInstall: false, CommandCheck: false, CommandDoctor: false,
-		CommandRunOnce: false, CommandStart: false, CommandStatus: false, CommandWatch: false, CommandLogs: false, CommandCancel: false,
+		CommandRunOnce: false, CommandStart: false, CommandStatus: false, CommandBackground: false, CommandWatch: false, CommandLogs: false, CommandCancel: false,
 		CommandRecover: false, CommandVersion: false, CommandHelp: false,
 	}
 	for _, c := range builtinCommands() {
@@ -161,6 +162,225 @@ func TestBuiltinRegistryCoverageAndAliases(t *testing.T) {
 		if err := Execute([]string{alias}, &out, &stderr, Options{Version: "v1", Commit: "abc"}); err != nil || out.String() != "sower-factory v1 (abc)\n" {
 			t.Fatalf("version alias %s: output=%q err=%v", alias, out.String(), err)
 		}
+	}
+}
+
+func TestBackgroundActionsAndOwnership(t *testing.T) {
+	oldHome, oldXDG, oldOS, oldCtl := os.Getenv("HOME"), os.Getenv("XDG_CONFIG_HOME"), backgroundGOOS, backgroundSystemctl
+	t.Cleanup(func() {
+		os.Setenv("HOME", oldHome)
+		os.Setenv("XDG_CONFIG_HOME", oldXDG)
+		backgroundGOOS, backgroundSystemctl = oldOS, oldCtl
+	})
+	home := t.TempDir()
+	os.Setenv("HOME", home)
+	os.Setenv("XDG_CONFIG_HOME", filepath.Join(home, "xdg"))
+	profile := filepath.Join(home, "profile")
+	units := filepath.Join(profile, "systemd")
+	if err := os.MkdirAll(units, 0700); err != nil {
+		t.Fatal(err)
+	}
+	for name, data := range map[string]string{"sower-ai-factory.service": "svc profile-one", "sower-ai-factory.timer": "timer profile-one"} {
+		if err := os.WriteFile(filepath.Join(units, name), []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	dst := filepath.Join(home, "xdg", "systemd", "user")
+	if err := os.MkdirAll(dst, 0700); err != nil {
+		t.Fatal(err)
+	}
+	for name, data := range map[string]string{"sower-ai-factory.service": "svc profile-one", "sower-ai-factory.timer": "timer profile-one"} {
+		if err := os.WriteFile(filepath.Join(dst, name), []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var calls [][]string
+	backgroundGOOS = "linux"
+	backgroundSystemctl = func(a ...string) ([]byte, error) {
+		calls = append(calls, append([]string{}, a...))
+		return []byte("ActiveState=inactive"), nil
+	}
+	invoke := func(action string) error {
+		var out, stderr bytes.Buffer
+		return Execute([]string{"background", action, "--profile", profile}, &out, &stderr)
+	}
+	if err := invoke("disable"); err != nil {
+		t.Fatal(err)
+	}
+	calls = nil
+	if err := os.Remove(filepath.Join(dst, "sower-ai-factory.timer")); err != nil {
+		t.Fatal(err)
+	}
+	if err := invoke("disable"); err == nil || len(calls) != 0 {
+		t.Fatalf("missing pair should not disable: err=%v calls=%v", err, calls)
+	}
+	if err := os.WriteFile(filepath.Join(dst, "sower-ai-factory.timer"), []byte("timer profile-one"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := invoke("disable"); err != nil {
+		t.Fatal(err)
+	}
+	if len(calls) != 1 || strings.Join(calls[0], " ") != "--user disable --now sower-ai-factory.timer" {
+		t.Fatalf("calls: %v", calls)
+	}
+	calls = nil
+	if err := invoke("status"); err != nil {
+		t.Fatal(err)
+	}
+	if len(calls) != 2 {
+		t.Fatalf("expected timer and service queries, got %v", calls)
+	}
+	// Neither action needs valid runtime configuration.
+	if err := os.MkdirAll(filepath.Join(profile, "factory"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(profile, "factory", "runtime.json"), []byte("invalid"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := invoke("status"); err != nil {
+		t.Fatal(err)
+	}
+	if err := invoke("disable"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(dst, "sower-ai-factory.timer")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(units, "sower-ai-factory.timer"), filepath.Join(dst, "sower-ai-factory.timer")); err != nil {
+		t.Fatal(err)
+	}
+	if err := invoke("disable"); err == nil {
+		t.Fatal("expected symlink ownership conflict")
+	}
+	backgroundGOOS = "darwin"
+	if err := invoke("disable"); err == nil {
+		t.Fatal("expected unsupported platform error")
+	}
+}
+
+func TestBackgroundEnableFlow(t *testing.T) {
+	if backgroundGOOS != "linux" {
+		t.Skip("installed systemd units are generated only on Linux")
+	}
+	oldOS, oldCtl, oldDoc := backgroundGOOS, backgroundSystemctl, backgroundDoctor
+	t.Cleanup(func() { backgroundGOOS, backgroundSystemctl, backgroundDoctor = oldOS, oldCtl, oldDoc })
+	backgroundGOOS = "linux"
+	backgroundDoctor = func(config.Config) (map[string]any, bool) { return map[string]any{"ready": true}, true }
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, "xdg"))
+	profile := filepath.Join(home, "profile")
+	bin := filepath.Join(home, "bin")
+	if err := os.MkdirAll(bin, 0700); err != nil {
+		t.Fatal(err)
+	}
+	script := "#!/bin/sh\numask 077\ncase \"$*\" in *'config get remote'*) echo 'https://github.com/sowerchurch/sower-ai-guardrails.git';; *' init '*) while [ $# -gt 0 ]; do if [ \"$1\" = --config ]; then shift; printf 'remote: https://github.com/sowerchurch/sower-ai-guardrails.git\\n' > \"$1\"; fi; shift; done;; esac\n"
+	comp := filepath.Join(bin, "companion")
+	if err := os.WriteFile(comp, []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin)
+	var out, stderr bytes.Buffer
+	if err := Execute([]string{"install", "--profile", profile}, &out, &stderr); err != nil {
+		t.Fatal(err)
+	}
+	rp := filepath.Join(profile, "factory", "runtime.json")
+	b, _ := json.Marshal(map[string]any{"version": 1, "enabled": true, "auto_approve": true, "authorized_account_ids": []string{"operator"}, "project_dir": home})
+	if err := os.WriteFile(rp, b, 0600); err != nil {
+		t.Fatal(err)
+	}
+	calls := [][]string{}
+	backgroundSystemctl = func(a ...string) ([]byte, error) { calls = append(calls, append([]string{}, a...)); return nil, nil }
+	invoke := func(args ...string) error { out.Reset(); stderr.Reset(); return Execute(args, &out, &stderr) }
+	if err := invoke("background", "--profile", profile, "enable"); err != nil {
+		t.Fatalf("enable: %v", err)
+	}
+	if len(calls) != 2 || strings.Join(calls[0], " ") != "--user daemon-reload" || strings.Join(calls[1], " ") != "--user enable --now sower-ai-factory.timer" {
+		t.Fatalf("calls: %v", calls)
+	}
+	if err := invoke("background", "enable", "--profile", profile); err != nil {
+		t.Fatalf("repeat enable: %v", err)
+	}
+	for _, failed := range []string{"daemon-reload", "enable"} {
+		failDir := filepath.Join(home, "fail-"+failed)
+		t.Setenv("XDG_CONFIG_HOME", failDir)
+		backgroundSystemctl = func(a ...string) ([]byte, error) {
+			joined := strings.Join(a, " ")
+			if (failed == "daemon-reload" && joined == "--user daemon-reload") || (failed == "enable" && strings.Contains(joined, " enable --now ")) {
+				return []byte("injected"), errors.New("injected failure")
+			}
+			return nil, nil
+		}
+		err := invoke("background", "enable", "--profile", profile)
+		if err == nil || !strings.Contains(err.Error(), "systemctl") {
+			t.Fatalf("%s failure: %v", failed, err)
+		}
+	}
+	backgroundSystemctl = func(a ...string) ([]byte, error) { calls = append(calls, append([]string{}, a...)); return nil, nil }
+	// Conflict discovered in timer must not publish the missing service.
+	dir := filepath.Join(home, "other")
+	t.Setenv("XDG_CONFIG_HOME", dir)
+	userUnits := filepath.Join(dir, "systemd", "user")
+	if err := os.MkdirAll(userUnits, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(userUnits, "sower-ai-factory.timer"), []byte("foreign"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := invoke("background", "enable", "--profile", profile); err == nil {
+		t.Fatal("expected timer conflict")
+	}
+	if _, err := os.Lstat(filepath.Join(userUnits, "sower-ai-factory.service")); !os.IsNotExist(err) {
+		t.Fatalf("service was installed before timer preflight: %v", err)
+	}
+	// Dangling symlink is rejected without creating its target.
+	if err := os.Remove(filepath.Join(userUnits, "sower-ai-factory.timer")); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(home, "dangling-target")
+	if err := os.Symlink(target, filepath.Join(userUnits, "sower-ai-factory.timer")); err != nil {
+		t.Fatal(err)
+	}
+	if err := invoke("background", "enable", "--profile", profile); err == nil {
+		t.Fatal("expected dangling symlink conflict")
+	}
+	if _, err := os.Lstat(target); !os.IsNotExist(err) {
+		t.Fatalf("dangling target created: %v", err)
+	}
+	// Consent-disabled runtime never reaches systemd.
+	if err := os.Remove(filepath.Join(userUnits, "sower-ai-factory.timer")); err != nil {
+		t.Fatal(err)
+	}
+	b, _ = json.Marshal(map[string]any{"version": 1, "enabled": false, "auto_approve": false, "authorized_account_ids": []string{"operator"}, "project_dir": home})
+	if err := os.WriteFile(rp, b, 0600); err != nil {
+		t.Fatal(err)
+	}
+	before := len(calls)
+	if err := invoke("background", "enable", "--profile", profile); err == nil || len(calls) != before {
+		t.Fatalf("consent-disabled activation: err=%v calls=%v", err, calls)
+	}
+}
+
+func TestBackgroundSystemctlFailureAndParser(t *testing.T) {
+	oldOS, oldCtl := backgroundGOOS, backgroundSystemctl
+	t.Cleanup(func() { backgroundGOOS, backgroundSystemctl = oldOS, oldCtl })
+	backgroundGOOS = "linux"
+	backgroundSystemctl = func(...string) ([]byte, error) { return []byte("no bus"), errors.New("failed") }
+	var out, stderr bytes.Buffer
+	if err := Execute([]string{"background", "status"}, &out, &stderr); err == nil || !strings.Contains(err.Error(), "systemctl status") {
+		t.Fatalf("error: %v", err)
+	}
+	if err := Execute([]string{"background", "unknown"}, &out, &stderr); err == nil {
+		t.Fatal("expected invalid action")
+	}
+	out.Reset()
+	stderr.Reset()
+	if err := Execute([]string{"background", "--help"}, &out, &stderr); err != nil || !strings.Contains(out.String()+stderr.String(), "enable|disable|status") {
+		t.Fatalf("help: %v %q %q", err, out.String(), stderr.String())
+	}
+	backgroundGOOS = "darwin"
+	if err := Execute([]string{"background", "status"}, &out, &stderr); err == nil || !strings.Contains(err.Error(), "only on Linux") {
+		t.Fatalf("error: %v", err)
 	}
 }
 
