@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"runtime"
 	"strings"
+	"time"
 )
 
 type Config struct {
@@ -244,6 +245,60 @@ func (c Config) Validate(active bool) error {
 			s, ok := p.(string)
 			if !ok || !contains([]string{"push", "create_pr", "lifecycle"}, s) {
 				return errors.New("invalid operator authorization permissions")
+			}
+		}
+		if waivers, exists := g["quality_gate_waivers"]; exists {
+			items, ok := waivers.([]any)
+			if !ok || len(items) == 0 {
+				return errors.New("malformed quality gate waivers")
+			}
+			seen := map[string]bool{}
+			for _, item := range items {
+				w, ok := item.(map[string]any)
+				if !ok {
+					return errors.New("malformed quality gate waiver")
+				}
+				for k := range w {
+					if !contains([]string{"human_account_id", "check", "action", "rationale", "source", "policy_revision", "candidate_sha", "expires_at", "revoked"}, k) {
+						return errors.New("unknown quality gate waiver field")
+					}
+				}
+				for _, k := range []string{"human_account_id", "check", "action", "rationale", "source", "policy_revision", "candidate_sha"} {
+					s, ok := w[k].(string)
+					if !ok || strings.TrimSpace(s) == "" {
+						return errors.New("malformed quality gate waiver")
+					}
+				}
+				if w["human_account_id"] != account {
+					return errors.New("quality gate waiver human must match operator grant")
+				}
+				check := w["check"].(string)
+				if !contains([]string{"build", "tests", "formatting", "static-analysis", "coverage", "dependency-vulnerabilities", "duplication"}, check) || seen[check] {
+					return errors.New("ineligible or duplicate quality gate waiver check")
+				}
+				seen[check] = true
+				if action := w["action"].(string); !contains([]string{"continue", "deliver", "create-pr"}, action) {
+					return errors.New("ineligible quality gate waiver action")
+				}
+				for _, key := range []string{"candidate_sha", "policy_revision"} {
+					if !regexp.MustCompile(`^[0-9a-f]{40}$`).MatchString(w[key].(string)) {
+						return errors.New("malformed quality gate waiver revision or candidate")
+					}
+				}
+				if exp, exists := w["expires_at"]; exists {
+					s, ok := exp.(string)
+					if !ok {
+						return errors.New("malformed waiver expiry")
+					}
+					if _, err := time.Parse(time.RFC3339, s); err != nil {
+						return errors.New("malformed waiver expiry")
+					}
+				}
+				if revoked, exists := w["revoked"]; exists {
+					if _, ok := revoked.(bool); !ok {
+						return errors.New("malformed waiver revocation")
+					}
+				}
 			}
 		}
 		guide, ok := g["workflow_guidance"].(map[string]any)
