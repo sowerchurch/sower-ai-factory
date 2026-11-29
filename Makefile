@@ -1,17 +1,29 @@
-PYTHON ?= python3
+GO ?= go
+VERSION ?= dev
+COMMIT ?= $(shell git rev-parse HEAD 2>/dev/null || echo unknown)
 INSTALL_DIR ?=
-PROFILE = $(if $(INSTALL_DIR),$(shell $(PYTHON) -c 'from pathlib import Path; print(Path("$(INSTALL_DIR)").expanduser())'),$(if $(XDG_CONFIG_HOME),$(XDG_CONFIG_HOME),$(HOME)/.config)/sower-ai-factory)
 APPROVAL_ACCOUNT_ID ?=
+PROJECT_DIR ?=
+ENABLE ?=
+LDFLAGS = -X main.version=$(VERSION) -X main.commit=$(COMMIT)
+BIN = bin/sower-factory
+PROFILE_ARGS = $(if $(INSTALL_DIR),--profile "$(INSTALL_DIR)",)
+INSTALL_ARGS = $(if $(APPROVAL_ACCOUNT_ID),--account-id "$(APPROVAL_ACCOUNT_ID)",) $(if $(PROJECT_DIR),--project-dir "$(PROJECT_DIR)",) $(if $(filter 1 true,$(ENABLE)),--enable,)
 
-.PHONY: install check
-
-install:
-	$(PYTHON) scripts/install.py install $(if $(INSTALL_DIR),--destination "$(INSTALL_DIR)",)
-	$(PYTHON) scripts/service.py install --profile "$(PROFILE)"
-	$(PYTHON) scripts/activate.py --profile "$(PROFILE)" --account-id "$(APPROVAL_ACCOUNT_ID)"
-	$(MAKE) check
-	PYTHONPATH="$(PROFILE)/lib" $(PYTHON) -P -m sower_factory --config "$(PROFILE)/factory/runtime.json" doctor
-	$(PYTHON) scripts/service.py start --profile "$(PROFILE)"
-
-check:
-	$(PYTHON) scripts/install.py check $(if $(INSTALL_DIR),--destination "$(INSTALL_DIR)",)
+.PHONY: build test vet install check bundle clean
+build:
+	mkdir -p bin
+	$(GO) build -ldflags '$(LDFLAGS)' -o $(BIN) ./cmd/sower-factory
+test:
+	$(GO) test ./...
+vet:
+	$(GO) vet ./...
+# Install/check never start or activate a service.
+install: build
+	$(BIN) install $(PROFILE_ARGS) $(INSTALL_ARGS)
+check: build
+	$(BIN) check $(PROFILE_ARGS)
+bundle:
+	sh scripts/build-release.sh dist "$(COMMIT)"
+clean:
+	rm -rf bin
