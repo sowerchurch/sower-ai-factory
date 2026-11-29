@@ -75,6 +75,27 @@ class InstallerTests(unittest.TestCase):
         with self.assertRaises(installer.InstallError):
             installer.run("check", self.source, self.dest, allow_root=True)
 
+    def test_mutable_runtime_config_and_selected_package(self):
+        factory = self.source / "factory"
+        factory.mkdir()
+        (factory / "runtime.json").write_text('{"enabled": false, "operator": 1}')
+        package = self.root / "sower_factory"
+        package.mkdir()
+        (package / "__init__.py").write_text("# package\n")
+        (package / "__main__.py").write_text("# cli\n")
+        (package / "ignored.pyc").write_bytes(b"not copied")
+        installer.run("install", self.source, self.dest, package_source=package, allow_root=True)
+        config = self.dest / "factory/runtime.json"
+        config.write_text('{"enabled": true, "edited": true}')
+        installer.run("install", self.source, self.dest, package_source=package, allow_root=True)
+        installer.run("check", self.source, self.dest, package_source=package, allow_root=True)
+        self.assertIn('"edited": true', config.read_text())
+        self.assertTrue((self.dest / "lib/sower_factory/__main__.py").exists())
+        self.assertFalse((self.dest / "lib/sower_factory/ignored.pyc").exists())
+        config.write_text("not json")
+        with self.assertRaises(installer.InstallError):
+            installer.run("check", self.source, self.dest, package_source=package, allow_root=True)
+
     def test_root_cli_rejected(self):
         self.put()
         with mock.patch.object(installer.os, "geteuid", return_value=0):

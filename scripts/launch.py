@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Explicitly launch the manually supervised OpenCode profile."""
+"""Explicitly launch the manually supervised OpenCode profile (never starts runner)."""
 import argparse
 import os
 from pathlib import Path
@@ -98,7 +98,7 @@ def launch(project_dir, profile_override=None, *, environ=None, which=shutil.whi
         raise LaunchError("OpenCode config lookup does not resolve to the selected profile")
 
     print("Manual supervised profile; project/system config and credentials may still apply. "
-          "First launch may download pinned plugin. No Jira runner.", file=sys.stderr, flush=True)
+          "First launch may download pinned plugin. This command does not start the Jira runner.", file=sys.stderr, flush=True)
     argv = [executable, "--standalone"]
     chdir(str(project))
     execvpe(executable, argv, env)

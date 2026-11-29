@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Safely install or compare the portable factory bundle and isolated Companion."""
 import argparse
+import json
 import os
 from pathlib import Path
 import stat
@@ -12,6 +13,15 @@ import tempfile
 
 class InstallError(Exception):
     pass
+
+
+def _validate_runtime_config(path):
+    try:
+        data = json.loads(path.read_text())
+        if not isinstance(data, dict) or not isinstance(data.get("enabled"), bool):
+            raise ValueError("expected object with boolean enabled")
+    except (OSError, ValueError, UnicodeError) as exc:
+        raise InstallError("runtime config is malformed: " + str(path)) from exc
 
 
 GUARDRAILS_URL = "https://github.com/sowerchurch/sower-ai-guardrails.git"
@@ -126,13 +136,23 @@ def _destination(destination):
     return Path(destination).expanduser()
 
 
-def run(action, source, destination, *, allow_root=False):
+def run(action, source, destination, *, allow_root=False, package_source=None):
     if action == "install" and os.geteuid() == 0 and not allow_root:
         raise InstallError("refusing to install as root; run as the intended user")
     sources = _source_files(Path(source))
     dest = Path(destination)
     _reject_symlink_components(dest)
     planned = [(item, dest / item.relative_to(source)) for item in sources]
+    mutable = {dest / "factory" / "runtime.json"}
+    if package_source is not None:
+        pkg = Path(package_source)
+        if not pkg.is_dir():
+            raise InstallError("runtime package directory is missing")
+        for item in sorted(pkg.glob("*.py")):
+            if item.is_file() and not item.is_symlink():
+                planned.append((item, dest / "lib" / "sower_factory" / item.name))
+        if not any(target.parent.name == "sower_factory" for _, target in planned):
+            raise InstallError("runtime package contains no Python files")
 
     # Validate every target before making any filesystem changes.
     for src, target in planned:
@@ -140,13 +160,17 @@ def run(action, source, destination, *, allow_root=False):
         if target.exists():
             if not stat.S_ISREG(target.lstat().st_mode):
                 raise InstallError("destination contains a non-regular file")
-            if src.read_bytes() != target.read_bytes():
+            if target in mutable:
+                _validate_runtime_config(target)
+            elif src.read_bytes() != target.read_bytes():
                 raise InstallError("destination conflict; no files were changed")
         elif action == "check":
             raise InstallError("bundle is not installed or is incomplete; run make install")
 
     if action == "check":
         return
+
+    # Existing mutable runtime configuration is validated, never compared or replaced.
 
     created_dirs, published = [], []
     try:
@@ -167,9 +191,16 @@ def run(action, source, destination, *, allow_root=False):
         for src, target in planned:
             _reject_symlink_components(target)
             if target.exists():
-                if not stat.S_ISREG(target.lstat().st_mode) or src.read_bytes() != target.read_bytes():
+                if not stat.S_ISREG(target.lstat().st_mode):
+                    raise InstallError("destination conflict; no files were changed")
+                if target in mutable:
+                    _validate_runtime_config(target)
+                elif src.read_bytes() != target.read_bytes():
                     raise InstallError("destination conflict; no files were changed")
                 continue
+            if target in mutable:
+                # validated below when installed; existing operator config is immutable to installer
+                pass
             fd, temp_name = tempfile.mkstemp(prefix=".sower-install-", dir=target.parent)
             try:
                 os.fchmod(fd, 0o600)
@@ -204,13 +235,14 @@ def main(argv=None):
     args = parser.parse_args(argv)
     root = Path(__file__).resolve().parent.parent
     try:
-        run(args.action, root / "templates", _destination(args.destination))
+        run(args.action, root / "templates", _destination(args.destination),
+            package_source=root / "sower_factory")
         if args.action == "install":
             bootstrap(_destination(args.destination), root)
     except (InstallError, OSError) as exc:
         print("install: " + (str(exc) or "operation failed"), file=sys.stderr)
         return 1
-    verb = "Installed setup-only bundle at " if args.action == "install" else "Checked bundle at "
+    verb = "Installed factory bundle at " if args.action == "install" else "Checked bundle at "
     print(verb + str(_destination(args.destination)) +
           ("; no services or credentials configured" if args.action == "install" else ""))
     return 0

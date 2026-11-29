@@ -31,27 +31,27 @@
       "atlassian": {
         "type": "remote",
         "url": "https://mcp.atlassian.com/v2/mcp",
-        "enabled": false
+        "disabled": true
       },
       "github": {
         "type": "remote",
         "url": "https://api.githubcopilot.com/mcp/",
-        "enabled": false
+        "disabled": true
       },
       "supabase": {
         "type": "remote",
         "url": "https://mcp.supabase.com/mcp",
-        "enabled": false
+        "disabled": true
       },
       "betterstack": {
         "type": "remote",
         "url": "https://example.invalid/replace-with-your-betterstack-mcp-url",
-        "enabled": false
+        "disabled": true
       },
       "companion": {
         "type": "local",
         "command": ["{env:SOWER_COMPANION_BIN}", "--home", "{env:SOWER_COMPANION_HOME}", "--config", "{env:SOWER_COMPANION_CONFIG}", "mcp"],
-        "enabled": false
+        "disabled": true
       }
     }
   }

@@ -1,10 +1,10 @@
 Sower AI Factory operating policy
 
-This bundle configures a supervised OpenCode environment. It does not implement
-Jira polling, durable run claims, a status bridge, recovery, or systemd startup.
-Never claim that those services are installed, running, or enforcing this policy.
+This profile supports supervised use and the separately configured local factory
+runner. Installing the bundle does not enable the runner or start its user service.
+Never claim a service is running or a check passed without observed evidence.
 These instructions guide behavior; they are not an OS sandbox or a substitute
-for tool permissions. Do not enable unattended execution with this bundle alone.
+for tool permissions, restricted credentials, and explicit operator activation.
 
 Authority and scope
 - Follow the selected repository's AGENTS.md, CLAUDE.md, and required skills.
@@ -76,8 +76,8 @@ Interruption and recovery
   branch/worktree/diff, pending decisions, known PR/comments and saved evidence.
   Session existence alone is not proof that an agent is running.
 - Never duplicate a worker, PR, comment or question after an uncertain outcome.
-  A production runner needs durable claims and artifact reconciliation; this
-  setup-only bundle does not provide them.
+  The local runner persists claims and publication intents. Unresolved external
+  outcomes still require reconciliation; persistence is not exactly-once delivery.
 - Confirmed active worker: monitor it. Uncertain interrupted implementation or
   validation: preserve artifacts and request human recovery approval. Missing or
   conflicted worktrees and inconsistent run mappings require investigation.
@@ -87,6 +87,6 @@ Interruption and recovery
   migration repetition, or artifact removal. Abandon means preserve, not delete.
 - Reuse validation evidence only if candidate state and assumptions still match.
   Local persistence is not a backup and cannot resurrect in-memory execution.
-- A future runner must enforce single-instance claims, bounded attempts/runtime,
-  operator cancellation and restart reconciliation before unattended operation.
+- Use single-instance claims, bounded attempts/runtime, operator cancellation
+  and restart reconciliation before relying on unattended operation.
   Two PCs with separate local state must not consume the same execution queue.

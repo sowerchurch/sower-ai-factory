@@ -22,7 +22,7 @@ class TemplateTests(unittest.TestCase):
         servers = self.config["mcp"]["servers"]
         self.assertEqual(set(servers), {"atlassian", "github", "supabase", "betterstack", "companion"})
         for server in servers.values():
-            self.assertIs(server["enabled"], False)
+            self.assertIs(server["disabled"], True)
             self.assertNotIn("headers", server)
             if "url" in server:
                 url = urlsplit(server["url"])

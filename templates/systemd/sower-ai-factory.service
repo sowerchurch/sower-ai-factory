@@ -1,0 +1,22 @@
+# Policy template: scripts/service.py renders these directives with absolute
+# profile, interpreter, and config paths before installing the unit.
+[Unit]
+Description=Sower AI Factory user service
+StartLimitIntervalSec=300
+StartLimitBurst=3
+
+[Service]
+Type=simple
+UMask=0077
+Environment=PYTHONPATH=/ABSOLUTE/PROFILE/lib
+Environment=PATH=/home/USER/.opencode/bin:/home/USER/.local/bin:/home/USER/go/bin:/usr/local/bin:/usr/bin:/bin
+EnvironmentFile=-/ABSOLUTE/PROFILE/factory/credentials.env
+WorkingDirectory=/ABSOLUTE/PROFILE/lib
+ExecStart=/ABSOLUTE/PYTHON -m sower_factory --config /ABSOLUTE/PROFILE/factory/runtime.json serve
+Restart=on-failure
+RestartSec=15
+KillMode=control-group
+TimeoutStopSec=30
+
+[Install]
+WantedBy=default.target
