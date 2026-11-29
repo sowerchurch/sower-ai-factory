@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/sowerchurch/sower-ai-factory/internal/config"
+	"github.com/sowerchurch/sower-ai-factory/internal/recovery"
 	_ "modernc.org/sqlite"
 )
 
@@ -205,6 +206,8 @@ func saveCheckpoint(dir string, v map[string]any) error {
 	return nil
 }
 
+func stringValue(m map[string]any, key string) string { s, _ := m[key].(string); return s }
+
 // Run dispatches a single invocation. Persisted ambiguous work is never replayed.
 func Run(ctx context.Context, c config.Config, out io.Writer, progress ...io.Writer) error {
 	var progressOut io.Writer
@@ -232,8 +235,10 @@ func Run(ctx context.Context, c config.Config, out io.Writer, progress ...io.Wri
 	if e != nil {
 		return e
 	}
-	if old["state"] == "running" || old["state"] == "recovery_required" {
-		return errors.New("interrupted run requires human investigation and recover")
+	if old["state"] == "running" || old["state"] == "recovery_required" || old["state"] == "launch_failed" {
+		if !recovery.ProvenNoLaunch(old) {
+			return recovery.Diagnostic(stringValue(old, "run_id"), stringValue(old, "state"), stringValue(old, "reason"), c.ProfileDir, c.SourcePath)
+		}
 	}
 	unfinished, e := unfinishedDatabaseRun(dir)
 	if e != nil {
@@ -331,6 +336,21 @@ func Run(ctx context.Context, c config.Config, out io.Writer, progress ...io.Wri
 	cmd.Stdout = f
 	cmd.Stderr = &boundedLogWriter{f: stderr, limit: 8 << 20}
 	e = cmd.Start()
+	if e != nil {
+		// Start failed and returned no process, so no worker is running. Persist
+		// this distinct outcome; spawn_pending alone is ambiguous after a crash.
+		if cmd.Process == nil {
+			intent["state"] = "launch_failed"
+			intent["launch_stage"] = "start_failed_no_child"
+			intent["reason"] = e.Error()
+			if se := saveCheckpoint(dir, intent); se != nil {
+				e = errors.Join(e, fmt.Errorf("could not persist no-launch outcome: %w", se))
+			}
+		}
+		_ = f.Close()
+		_ = stderr.Close()
+		return fmt.Errorf("worker did not start (run %s): %w", rid, e)
+	}
 	if e == nil {
 		intent["pid"] = cmd.Process.Pid
 		intent["launch_stage"] = "spawned_identity_pending"

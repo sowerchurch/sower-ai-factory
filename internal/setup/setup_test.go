@@ -14,6 +14,34 @@ import (
 	"testing"
 )
 
+func TestCheckRecoveryOnlyAllowsExactNoLaunchMarker(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		cp      map[string]any
+		wantErr bool
+	}{
+		{"valid", map[string]any{"state": "launch_failed", "launch_stage": "start_failed_no_child", "run_id": "r"}, false},
+		{"pending", map[string]any{"state": "launch_failed", "launch_stage": "spawn_pending", "run_id": "r"}, true},
+		{"identity", map[string]any{"state": "launch_failed", "launch_stage": "start_failed_no_child", "identity": map[string]any{}, "run_id": "r"}, true},
+		{"uncertain", map[string]any{"state": "launch_failed", "launch_stage": "start_failed_no_child", "uncertain_launch": "false", "run_id": "r"}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := t.TempDir()
+			b, _ := json.Marshal(tc.cp)
+			if err := os.WriteFile(filepath.Join(d, "checkpoint.json"), b, 0600); err != nil {
+				t.Fatal(err)
+			}
+			err := checkRecovery(d, "/tmp/profile 'quoted", "/tmp/custom config.json")
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("checkRecovery err=%v wantErr=%v", err, tc.wantErr)
+			}
+			if err != nil && (!strings.Contains(err.Error(), "sower-factory status --config '/tmp/custom config.json' --json") || !strings.Contains(err.Error(), "sower-factory logs --config '/tmp/custom config.json' --stderr") || !strings.Contains(err.Error(), "'run:r'")) {
+				t.Fatalf("non-actionable diagnostic: %v", err)
+			}
+		})
+	}
+}
+
 func fakeCompanion(t *testing.T, profile string) {
 	t.Helper()
 	d := filepath.Join(profile, "companion", "bin")
