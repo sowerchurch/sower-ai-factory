@@ -23,7 +23,7 @@ for target in linux_amd64 linux_arm64 darwin_amd64 darwin_arm64; do
   bin="$tmp/sower-factory"
   (cd "$root" && CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" go build -trimpath \
     -ldflags "-X main.version=$commit -X main.commit=$commit" -o "$bin" ./cmd/sower-factory)
-  (cd "$tmp" && tar -czf "$out/sower-factory_${target}.tar.gz" sower-factory)
+  (cd "$tmp" && COPYFILE_DISABLE=1 tar -czf "$out/sower-factory_${target}.tar.gz" sower-factory)
   rm -f "$bin"
 done
 cp "$root/setup.sh" "$out/setup.sh"

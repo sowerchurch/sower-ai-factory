@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 fail() { printf 'sower-factory installer: %s\n' "$*" >&2; exit 1; }
-usage() { printf '%s\n' 'Usage: setup.sh [--help] [--version build-<full40hexsha>]' 'Installs sower-factory from latest release by default.' 'INSTALL_DIR is the absolute binary destination (default: $HOME/.local/bin); unrelated to Go --profile and Make INSTALL_DIR.'; }
+usage() { printf '%s\n' 'Usage: setup.sh [--help] [--version build-<full40hexsha>]' 'Installs sower-factory from latest release by default.' 'INSTALL_DIR is the absolute binary destination (default: $HOME/.local/bin).' 'After installation, run: sower-factory web --project-dir /absolute/path/to/repository'; }
 version=latest
 while [ "$#" -gt 0 ]; do
  case "$1" in --help|-h) usage; exit 0;; --version) [ "$#" -ge 2 ] || fail '--version requires a tag'; version=$2; shift 2;; *) fail "unknown option: $1";; esac

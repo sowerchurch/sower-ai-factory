@@ -1,223 +1,263 @@
+// Package cli bootstraps the local factory application.
 package cli
 
 import (
-	"encoding/json"
+	"context"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
+	"net"
+	"net/http"
 	"os"
+	"os/exec"
+	"os/signal"
 	"path/filepath"
-	"runtime"
 	"strings"
+	"syscall"
+	"time"
 
 	"github.com/sowerchurch/sower-ai-factory/internal/config"
+	"github.com/sowerchurch/sower-ai-factory/internal/factory"
+	"github.com/sowerchurch/sower-ai-factory/internal/model"
+	"github.com/sowerchurch/sower-ai-factory/internal/opencode"
+	"github.com/sowerchurch/sower-ai-factory/internal/store"
+	"github.com/sowerchurch/sower-ai-factory/internal/web"
 )
 
 type Options struct{ Version, Commit string }
 
-// Command is the enum of built-in CLI command names.
-type Command string
-
-const (
-	CommandInstall    Command = "install"
-	CommandCheck      Command = "check"
-	CommandDoctor     Command = "doctor"
-	CommandRunOnce    Command = "run-once"
-	CommandStart      Command = "start"
-	CommandStatus     Command = "status"
-	CommandBackground Command = "background"
-	CommandWatch      Command = "watch"
-	CommandLogs       Command = "logs"
-	CommandCancel     Command = "cancel"
-	CommandRecover    Command = "recover"
-	CommandVersion    Command = "version"
-	CommandHelp       Command = "help"
-)
-
-type command struct {
-	name                         Command
-	aliases                      []string
-	usage                        string
-	profile, runtime, positional bool
-	configure                    func(*flag.FlagSet, *invocation)
-	validate                     func(*invocation, []string) error
-	run                          func(*invocation) error
-}
-
-type invocation struct {
-	out, errOut                                          io.Writer
-	build                                                Options
-	commands                                             []command
-	profile, configPath, account, project, issue, reason string
-	enable, json, follow, stderr                         bool
-	cfg                                                  config.Config
-	backgroundAction                                     string
-}
-
 func Execute(args []string, out, errOut io.Writer, options ...Options) error {
-	build := Options{Version: "dev", Commit: "unknown"}
-	if len(options) != 0 {
+	build := Options{"dev", "unknown"}
+	if len(options) > 0 {
 		build = options[0]
 	}
-	return executeCommands(args, out, errOut, build, builtinCommands())
-}
-
-// Definitions own flags, validation and execution; dispatch is independent of
-// the built-in command set.
-func executeCommands(args []string, out, errOut io.Writer, build Options, commands []command) error {
-	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
-		return errors.New("supported platforms are Linux and macOS")
+	if len(args) == 0 || args[0] == "help" || args[0] == "--help" || args[0] == "-h" {
+		_, err := fmt.Fprintln(out, "Usage: sower-factory web [flags]\nCommands: web, help, version")
+		return err
 	}
-	i := &invocation{out: out, errOut: errOut, build: build, commands: commands}
-	if len(args) == 0 {
-		usage(out, commands)
-		return nil
-	}
-	registry := make(map[string]command)
-	for _, c := range commands {
-		for _, name := range append([]string{string(c.name)}, c.aliases...) {
-			if _, exists := registry[name]; exists {
-				return fmt.Errorf("duplicate command %q", name)
-			}
-			registry[name] = c
+	if args[0] == "version" || args[0] == "--version" || args[0] == "-version" {
+		if len(args) != 1 {
+			return errors.New("version accepts no arguments")
 		}
+		_, err := fmt.Fprintf(out, "sower-factory %s (%s)\n", build.Version, build.Commit)
+		return err
 	}
-	c, ok := registry[args[0]]
-	if !ok {
+	if args[0] != "web" {
 		return fmt.Errorf("unknown command %q (see --help)", args[0])
 	}
-	fs := flag.NewFlagSet(string(c.name), flag.ContinueOnError)
+	fs := flag.NewFlagSet("web", flag.ContinueOnError)
 	fs.SetOutput(errOut)
-	fs.Usage = func() {
-		fmt.Fprintf(errOut, "Usage: sower-factory %s %s\n", c.name, c.usage)
-		fs.PrintDefaults()
-	}
-	if c.profile {
-		fs.StringVar(&i.profile, "profile", "", fmt.Sprintf("profile directory (defaults to %s)", defaultProfileHelp()))
-		fs.StringVar(&i.configPath, "config", "", "runtime config path (defaults to <profile>/factory/runtime.json)")
-	}
-	if c.configure != nil {
-		c.configure(fs, i)
-	}
-	remaining := args[1:]
-	if c.positional {
-		remaining = reorderPositionals(remaining, fs)
-	}
-	if err := fs.Parse(remaining); err != nil {
+	var flags model.Config
+	var path string
+	fs.StringVar(&flags.ProjectDir, "project-dir", "", "Git repository root")
+	fs.StringVar(&flags.Listen, "listen", "", "loopback listener")
+	fs.StringVar(&flags.StateDir, "state-dir", "", "private state directory")
+	fs.StringVar(&path, "config", "", "web JSON configuration")
+	fs.StringVar(&flags.OpenCodeURL, "opencode-url", "", "OpenCode server URL")
+	fs.StringVar(&flags.OpenCodeBin, "opencode-bin", "", "OpenCode executable")
+	fs.StringVar(&flags.Model, "model", "", "provider/model")
+	fs.StringVar(&flags.TestCommand, "test-command", "", "test command")
+	fs.StringVar(&flags.QualityCommand, "quality-command", "", "quality command")
+	fs.IntVar(&flags.TimeoutSeconds, "timeout", 0, "run timeout in seconds")
+	fs.IntVar(&flags.MaxAttempts, "max-attempts", 0, "maximum attempts")
+	if err := fs.Parse(args[1:]); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
 		}
 		return err
 	}
-	if c.validate != nil {
-		if err := c.validate(i, fs.Args()); err != nil {
+	if fs.NArg() != 0 {
+		return errors.New("unexpected arguments")
+	}
+	cfg := model.Config{Listen: "127.0.0.1:8787", OpenCodeBin: "opencode", TimeoutSeconds: 3600, MaxAttempts: 3}
+	if path != "" {
+		if err := config.LoadWeb(path, &cfg); err != nil {
 			return err
 		}
-	} else if fs.NArg() != 0 {
-		return fmt.Errorf("unexpected arguments: %s", strings.Join(fs.Args(), " "))
 	}
-	if c.profile {
-		if i.profile != "" && i.configPath != "" && !within(i.profile, i.configPath) {
-			return errors.New("--config must be inside the --profile directory when both are supplied")
+	fs.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "project-dir":
+			cfg.ProjectDir = flags.ProjectDir
+		case "listen":
+			cfg.Listen = flags.Listen
+		case "state-dir":
+			cfg.StateDir = flags.StateDir
+		case "opencode-url":
+			cfg.OpenCodeURL = flags.OpenCodeURL
+		case "opencode-bin":
+			cfg.OpenCodeBin = flags.OpenCodeBin
+		case "model":
+			cfg.Model = flags.Model
+		case "test-command":
+			cfg.TestCommand = flags.TestCommand
+		case "quality-command":
+			cfg.QualityCommand = flags.QualityCommand
+		case "timeout":
+			cfg.TimeoutSeconds = flags.TimeoutSeconds
+		case "max-attempts":
+			cfg.MaxAttempts = flags.MaxAttempts
 		}
-		if i.profile == "" {
-			var err error
-			i.profile, err = config.DefaultProfile()
-			if err != nil {
-				return err
-			}
-		}
-		if !c.runtime && i.configPath != "" {
-			return fmt.Errorf("--config is not valid for %s; use --profile", c.name)
-		}
+	})
+	if err := config.PrepareWeb(&cfg); err != nil {
+		return err
 	}
-	if c.runtime {
-		path := i.configPath
-		if path == "" {
-			path = filepath.Join(i.profile, "factory", "runtime.json")
+	fs.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "test-command":
+			cfg.TestCommand = flags.TestCommand
+		case "quality-command":
+			cfg.QualityCommand = flags.QualityCommand
 		}
-		cfg, err := config.Load(path)
-		if err != nil {
-			return err
-		}
-		if err := cfg.Validate(false); err != nil {
-			return err
-		}
-		i.cfg = cfg
-	}
-	return c.run(i)
+	})
+	return serve(cfg, build.Version, out)
 }
 
-func defaultProfileHelp() string {
-	p, err := config.DefaultProfile()
-	if err != nil {
-		return "the platform config directory/sower-ai-factory"
-	}
-	return p
-}
-
-func reorderPositionals(args []string, fs *flag.FlagSet) []string {
-	var flags, pos []string
-	endFlags := false
-	for n := 0; n < len(args); n++ {
-		a := args[n]
-		if a == "--" && !endFlags {
-			endFlags = true
-			continue
-		}
-		if !endFlags && strings.HasPrefix(a, "-") {
-			flags = append(flags, a)
-			f := fs.Lookup(strings.TrimLeft(a, "-"))
-			if f != nil && !strings.Contains(a, "=") {
-				boolean, ok := f.Value.(interface{ IsBoolFlag() bool })
-				if (!ok || !boolean.IsBoolFlag()) && n+1 < len(args) && !strings.HasPrefix(args[n+1], "-") {
-					flags = append(flags, args[n+1])
-					n++
-				}
-			}
-		} else {
-			pos = append(pos, a)
-		}
-	}
-	if endFlags {
-		flags = append(flags, "--")
-	}
-	return append(flags, pos...)
-}
-
-func within(profile, path string) bool {
-	p, err := filepath.Abs(profile)
-	if err != nil {
-		return false
-	}
-	q, err := filepath.Abs(path)
-	if err != nil {
-		return false
-	}
-	rel, err := filepath.Rel(p, q)
-	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator))
-}
-
-func printJSON(w io.Writer, v any) error {
-	b, err := json.MarshalIndent(v, "", "  ")
+func serve(cfg model.Config, version string, out io.Writer) (result error) {
+	lock, err := repositoryLock(cfg)
 	if err != nil {
 		return err
 	}
-	_, err = fmt.Fprintln(w, string(b))
-	return err
-}
-
-func printMap(w io.Writer, m map[string]any) {
-	for k, v := range m {
-		fmt.Fprintf(w, "%s: %v\n", k, v)
+	defer func() {
+		if e := lock.Close(); result == nil {
+			result = e
+		}
+	}()
+	st, err := store.Open(cfg.StateDir)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if e := st.Close(); result == nil {
+			result = e
+		}
+	}()
+	listener, err := net.Listen("tcp", cfg.Listen)
+	if err != nil {
+		return err
+	}
+	defer listener.Close()
+	runtime := opencode.New(opencode.Config{URL: cfg.OpenCodeURL, Token: cfg.OpenCodeToken, Binary: cfg.OpenCodeBin, Directory: cfg.ProjectDir})
+	engine, err := factory.New(context.Background(), cfg, st, runtime)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if e := engine.Close(); result == nil {
+			result = e
+		}
+	}()
+	server := &http.Server{Handler: web.New(cfg, version, engine, st, runtime, listener.Addr()), ReadHeaderTimeout: 5 * time.Second}
+	if _, err = fmt.Fprintf(out, "http://%s\n", listener.Addr()); err != nil {
+		return err
+	}
+	done := make(chan error, 1)
+	go func() { done <- server.Serve(listener) }()
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	select {
+	case err = <-done:
+		if !errors.Is(err, http.ErrServerClosed) {
+			return err
+		}
+		return nil
+	case <-ctx.Done():
+		shutdown, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err = server.Shutdown(shutdown); err != nil {
+			_ = server.Close()
+			return err
+		}
+		err = <-done
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
+			return err
+		}
+		return nil
 	}
 }
 
-func usage(w io.Writer, commands []command) {
-	fmt.Fprintln(w, "Usage: sower-factory <command> [flags]\nCommands:")
-	for _, c := range commands {
-		fmt.Fprintf(w, "  %s %s\n", c.name, c.usage)
+func repositoryLock(cfg model.Config) (*os.File, error) {
+	b, err := exec.Command("git", "-C", cfg.ProjectDir, "rev-parse", "--git-path", "sower-factory-web.lock").Output()
+	if err != nil {
+		return nil, fmt.Errorf("git lock path: %w", err)
 	}
-	fmt.Fprintln(w, "Common flags: --profile DIR; runtime commands also accept --config FILE\nInstall/check never activate a service. --enable consents only to automatic tools, not task approval.")
+	path := strings.TrimSpace(string(b))
+	if !filepath.IsAbs(path) {
+		path = filepath.Join(cfg.ProjectDir, path)
+	}
+	if err = store.SafePath(path); err != nil {
+		return nil, err
+	}
+	fd, err := syscall.Open(path, syscall.O_CREAT|syscall.O_RDWR|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0600)
+	if err != nil {
+		return nil, err
+	}
+	f := os.NewFile(uintptr(fd), path)
+	fail := func(e error) (*os.File, error) { f.Close(); return nil, e }
+	st, err := f.Stat()
+	if err != nil {
+		return fail(err)
+	}
+	if !st.Mode().IsRegular() {
+		return fail(errors.New("repository lock must be a regular file"))
+	}
+	if stat, ok := st.Sys().(*syscall.Stat_t); ok && stat.Nlink != 1 {
+		return fail(errors.New("repository lock must not be hard linked"))
+	}
+	if err = f.Chmod(0600); err != nil {
+		return fail(err)
+	}
+	if err = syscall.Flock(fd, syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		return fail(errors.New("another sower-factory web process holds the repository lock"))
+	}
+	old, err := io.ReadAll(io.LimitReader(f, 4097))
+	if err != nil {
+		return fail(err)
+	}
+	if len(old) > 4096 {
+		return fail(errors.New("invalid repository lock identity"))
+	}
+	previous := strings.TrimSpace(string(old))
+	if previous != "" && previous != cfg.StateDir {
+		if !filepath.IsAbs(previous) {
+			return fail(errors.New("unknown previous state directory; use the original --state-dir"))
+		}
+		if err = store.SafePath(previous); err != nil {
+			return fail(fmt.Errorf("previous state directory: %w", err))
+		}
+		if st, e := os.Lstat(filepath.Join(previous, "web.sqlite3")); e != nil || !st.Mode().IsRegular() {
+			return fail(fmt.Errorf("previous state unavailable; restart with --state-dir %s", previous))
+		}
+		prior, e := store.Open(previous)
+		if e != nil {
+			return fail(fmt.Errorf("cannot inspect previous --state-dir %s: %w", previous, e))
+		}
+		runs, e := prior.List()
+		closeErr := prior.Close()
+		if e == nil {
+			e = closeErr
+		}
+		if e != nil {
+			return fail(e)
+		}
+		for _, r := range runs {
+			if r.Status == "running" {
+				return fail(fmt.Errorf("previous run may be active; restart with --state-dir %s", previous))
+			}
+		}
+	}
+	if _, err = f.Seek(0, 0); err != nil {
+		return fail(err)
+	}
+	if _, err = f.WriteString(cfg.StateDir + "\n"); err != nil {
+		return fail(err)
+	}
+	if err = f.Truncate(int64(len(cfg.StateDir) + 1)); err != nil {
+		return fail(err)
+	}
+	if err = f.Sync(); err != nil {
+		return fail(err)
+	}
+	return f, nil
 }
