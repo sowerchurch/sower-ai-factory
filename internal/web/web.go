@@ -23,6 +23,7 @@ import (
 type Engine interface {
 	Start(model.StartRequest) (model.Run, error)
 	Cancel(string) error
+	AnswerQuestion(context.Context, string, string, map[string]any) error
 }
 type Health interface {
 	Health(context.Context) (opencode.Info, error)
@@ -78,7 +79,7 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if name == "" {
 		name = "index.html"
 	}
-	if name != "index.html" && name != "app.js" && name != "styles.css" {
+	if name != "index.html" && name != "app.js" && name != "board.mjs" && name != "questions.mjs" && name != "styles.css" {
 		http.NotFound(w, r)
 		return
 	}
@@ -90,7 +91,7 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch name {
 	case "index.html":
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	case "app.js":
+	case "app.js", "board.mjs", "questions.mjs":
 		w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
 	case "styles.css":
 		w.Header().Set("Content-Type", "text/css; charset=utf-8")
@@ -149,7 +150,7 @@ func (s *server) api(w http.ResponseWriter, r *http.Request) {
 		case "/api/info":
 			health := map[string]any{"ready": false}
 			if s.health != nil {
-				ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+				ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 				defer cancel()
 				info, err := s.health.Health(ctx)
 				if err == nil {
@@ -157,6 +158,9 @@ func (s *server) api(w http.ResponseWriter, r *http.Request) {
 					if info.Version != "" {
 						health["version"] = info.Version
 					}
+					health["agent"] = info.Agent
+					health["plugin"] = info.Plugin
+					health["subagents"] = info.Subagents
 				} else {
 					msg := err.Error()
 					if s.cfg.OpenCodeToken != "" {
@@ -167,7 +171,7 @@ func (s *server) api(w http.ResponseWriter, r *http.Request) {
 			} else {
 				health["error"] = "OpenCode unavailable"
 			}
-			s.jsonResponse(w, 200, map[string]any{"name": "sower-factory", "version": s.version, "project_dir": s.cfg.ProjectDir, "state_dir": s.cfg.StateDir, "model": s.cfg.Model, "test_command": s.cfg.TestCommand, "quality_command": s.cfg.QualityCommand, "opencode": health, "delegation": false})
+			s.jsonResponse(w, 200, map[string]any{"name": "sower-factory", "version": s.version, "project_dir": s.cfg.ProjectDir, "state_dir": s.cfg.StateDir, "model": s.cfg.Model, "test_command": s.cfg.TestCommand, "quality_command": s.cfg.QualityCommand, "opencode": health, "delegation": health["ready"] == true, "delegation_stages": []string{"builder"}})
 			return
 		case "/api/workflows":
 			s.jsonResponse(w, 200, factory.Workflows())
@@ -257,12 +261,33 @@ func (s *server) api(w http.ResponseWriter, r *http.Request) {
 			s.jsonResponse(w, 202, map[string]string{"status": "cancelling"})
 			return
 		}
+		if len(parts) == 4 && parts[1] == "questions" && parts[3] == "answer" && r.Method == http.MethodPost {
+			r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
+			d := json.NewDecoder(r.Body)
+			d.DisallowUnknownFields()
+			var request struct {
+				Answer map[string]any `json:"answer"`
+			}
+			var extra any
+			if err := d.Decode(&request); err != nil || request.Answer == nil || d.Decode(&extra) != io.EOF {
+				fail(w, 400, "expected one JSON object with an answer object")
+				return
+			}
+			if err := s.engine.AnswerQuestion(r.Context(), id, parts[2], request.Answer); err != nil {
+				s.engineError(w, err)
+				return
+			}
+			s.jsonResponse(w, 200, map[string]string{"status": "answered"})
+			return
+		}
 	}
 	fail(w, 404, "not found")
 }
 func (s *server) engineError(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, factory.ErrBusy):
+		s.jsonResponse(w, 409, map[string]string{"error": err.Error()})
+	case errors.Is(err, factory.ErrQuestionStale):
 		s.jsonResponse(w, 409, map[string]string{"error": err.Error()})
 	case errors.Is(err, factory.ErrInvalid):
 		s.jsonResponse(w, 400, map[string]string{"error": err.Error()})

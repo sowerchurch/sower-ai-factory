@@ -159,12 +159,19 @@ func (e *Engine) verify(ctx context.Context, r *model.Run, build model.Envelope,
 }
 
 func (e *Engine) commit(ctx context.Context, r *model.Run, name string, before treeState, env model.Envelope) (out treeState, retErr error) {
-	p, err := e.begin(r, name, "code", "git")
+	p, cp, done, err := e.enter(r, name, "code", "git", struct {
+		Name     string
+		Before   treeState
+		Envelope model.Envelope
+	}{name, before, env})
 	if err != nil {
 		return out, err
 	}
+	if done {
+		return cp.After, replay(cp)
+	}
 	defer func() {
-		if err := e.end(r, p, retErr); err != nil {
+		if err := e.complete(r, p, cp, model.Envelope{}, retErr, retErr); err != nil {
 			retErr = errors.Join(retErr, err)
 		}
 	}()
@@ -205,12 +212,15 @@ func (e *Engine) checkTree(ctx context.Context) (treeState, error) {
 }
 
 func (e *Engine) captureChanges(ctx context.Context, r *model.Run) (out model.Envelope, retErr error) {
-	p, err := e.begin(r, "changes", "code", "git")
+	p, cp, done, err := e.enter(r, "changes", "code", "git", r.Baseline)
 	if err != nil {
 		return out, err
 	}
+	if done {
+		return cp.Envelope, replay(cp)
+	}
 	defer func() {
-		if err := e.end(r, p, retErr); err != nil {
+		if err := e.complete(r, p, cp, out, retErr, retErr); err != nil {
 			retErr = errors.Join(retErr, err)
 		}
 	}()
@@ -222,7 +232,16 @@ func (e *Engine) captureChanges(ctx context.Context, r *model.Run) (out model.En
 	if err != nil {
 		return out, err
 	}
-	cmd := exec.CommandContext(ctx, "git", "diff", "--binary", r.Baseline, "--")
+	baseline := r.Baseline
+	if baseline == "" {
+		baseline, err = gitOutput(ctx, e.cfg.ProjectDir, "hash-object", "-w", "-t", "tree", "--stdin")
+		if err != nil {
+			f.Close()
+			return out, err
+		}
+		baseline = strings.TrimSpace(baseline)
+	}
+	cmd := exec.CommandContext(ctx, "git", "diff", "--binary", baseline, "--")
 	cmd.Dir = e.cfg.ProjectDir
 	cmd.Stdout = f
 	err = cmd.Run()

@@ -1,4 +1,4 @@
-# Builder Agent
+# Builder stage contract
 
 ## Purpose
 

@@ -115,6 +115,183 @@ func finish(t *testing.T, e *Engine, st *store.Store, r model.Run) model.Run {
 }
 func reply(v any) opencode.Reply { b, _ := json.Marshal(v); return opencode.Reply{Text: string(b)} }
 
+func TestOrchestratorStageContracts(t *testing.T) {
+	for _, role := range []string{"builder", "scout"} {
+		t.Run(role, func(t *testing.T) {
+			const prompt = "Inspect the game without changing unrelated files."
+			rt := &fakeRuntime{send: func(_ context.Context, o opencode.SessionOptions, req opencode.Request) (opencode.Reply, error) {
+				if !strings.Contains(req.Text, prompt) || !strings.Contains(req.Text, "installed OMO Slim Orchestrator") {
+					t.Errorf("missing request or runtime contract: %s", req.Text)
+				}
+				if role == "builder" {
+					if !strings.Contains(req.Text, "Use native specialists") || !strings.Contains(req.Text, `Configured test command: "npm test"`) || strings.Contains(req.Text, "delegation are unavailable") {
+						t.Errorf("builder cannot delegate or verify: %s", req.Text)
+					}
+					return reply(model.Envelope{Status: "success"}), nil
+				}
+				if !strings.Contains(req.Text, "forbids shell access and delegation") {
+					t.Errorf("narrow stage lost constraints: %s", req.Text)
+				}
+				path := filepath.Join(o.HandoffDir, "scout_findings.md")
+				if err := os.WriteFile(path, []byte("findings"), 0600); err != nil {
+					return opencode.Reply{}, err
+				}
+				return reply(model.Envelope{Status: "success", Artifacts: []string{path}}), nil
+			}}
+			e, st, _ := fixture(t, rt, model.Config{TestCommand: "npm test"})
+			r, err := e.Start(model.StartRequest{Workflow: "prompt", Agent: role, Prompt: prompt})
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := finish(t, e, st, r)
+			if got.Status != "accepted" || got.RuntimeAgent != "orchestrator" {
+				t.Fatalf("run: %+v", got)
+			}
+		})
+	}
+}
+
+func unbornFixture(t *testing.T, rt *fakeRuntime) (*Engine, *store.Store, string) {
+	t.Helper()
+	root := unbornRepo(t)
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Open(filepath.Join(dir, "state"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	e, err := New(context.Background(), model.Config{ProjectDir: root, TestCommand: "true", MaxAttempts: 1}, st, rt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = e.Close() })
+	return e, st, root
+}
+
+func TestUnbornPromptScout(t *testing.T) {
+	rt := &fakeRuntime{send: func(_ context.Context, o opencode.SessionOptions, _ opencode.Request) (opencode.Reply, error) {
+		p := filepath.Join(o.HandoffDir, "scout_findings.md")
+		if err := os.WriteFile(p, []byte("findings"), 0600); err != nil {
+			return opencode.Reply{}, err
+		}
+		return reply(model.Envelope{Status: "success", Artifacts: []string{p}}), nil
+	}}
+	e, st, root := unbornFixture(t, rt)
+	r, err := e.Start(model.StartRequest{Workflow: "prompt", Agent: "scout", Prompt: "find"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := finish(t, e, st, r)
+	if got.Status != "accepted" || got.Baseline != "" {
+		t.Fatalf("run: %+v", got)
+	}
+	if s := snapshot(t, root); s.Head != "" {
+		t.Fatal("scout created a commit")
+	}
+}
+
+func TestUnbornPolicies(t *testing.T) {
+	rt := &fakeRuntime{send: func(_ context.Context, o opencode.SessionOptions, _ opencode.Request) (opencode.Reply, error) {
+		if err := os.WriteFile(filepath.Join(o.Directory, "forbidden"), []byte("keep"), 0600); err != nil {
+			return opencode.Reply{}, err
+		}
+		return reply(model.Envelope{Status: "success"}), nil
+	}}
+	e, st, root := unbornFixture(t, rt)
+	r, err := e.Start(model.StartRequest{Workflow: "prompt", Agent: "scout", Prompt: "find"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := finish(t, e, st, r)
+	if got.Status != "failed" || !strings.Contains(got.Error, "write policy") {
+		t.Fatalf("scout wrote file: %+v", got)
+	}
+	if _, err := e.Start(model.StartRequest{Workflow: "plan_build", Prompt: "build"}); !errors.Is(err, ErrInvalid) || !strings.Contains(err.Error(), "clean checkout") {
+		t.Fatalf("dirty unborn checkout accepted: %v", err)
+	}
+	testGit(t, root, "add", "forbidden")
+	index := testGit(t, root, "ls-files", "--stage")
+	if _, err := e.Start(model.StartRequest{Workflow: "plan_build", Prompt: "build"}); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("staged unborn checkout accepted: %v", err)
+	}
+	if testGit(t, root, "ls-files", "--stage") != index {
+		t.Fatal("staged content changed")
+	}
+}
+
+func TestUnbornSimpleSDLCLifecycle(t *testing.T) {
+	rt := &fakeRuntime{send: func(_ context.Context, o opencode.SessionOptions, req opencode.Request) (opencode.Reply, error) {
+		write := func(p, text string) error {
+			if err := os.MkdirAll(filepath.Dir(p), 0700); err != nil {
+				return err
+			}
+			return os.WriteFile(p, []byte(text), 0600)
+		}
+		env := model.Envelope{Status: "success", Summary: o.Role}
+		switch o.Role {
+		case "planner":
+			p := filepath.Join(o.HandoffDir, "plan.md")
+			if err := write(p, "plan"); err != nil {
+				return opencode.Reply{}, err
+			}
+			if err := write(filepath.Join(o.Directory, "specs/plan.md"), "plan"); err != nil {
+				return opencode.Reply{}, err
+			}
+			env.Artifacts = []string{p, "specs/plan.md"}
+		case "builder":
+			if err := write(filepath.Join(o.Directory, "game.txt"), "tic-tac-toe"); err != nil {
+				return opencode.Reply{}, err
+			}
+			env.ChangedFiles = []string{"game.txt"}
+		case "reviewer":
+			p := filepath.Join(o.HandoffDir, "review.md")
+			if err := write(p, "approved"); err != nil {
+				return opencode.Reply{}, err
+			}
+			yes := true
+			env.Approved, env.Artifacts = &yes, []string{p}
+		case "documenter":
+			diff, err := os.ReadFile(filepath.Join(o.HandoffDir, "changes.diff"))
+			if err != nil {
+				return opencode.Reply{}, err
+			}
+			if !strings.Contains(string(diff), "+tic-tac-toe") || !strings.Contains(string(diff), "+plan") {
+				return opencode.Reply{}, fmt.Errorf("missing root diff: %s", diff)
+			}
+			p := filepath.Join(o.HandoffDir, "document.md")
+			if err := write(p, "document"); err != nil {
+				return opencode.Reply{}, err
+			}
+			if err := write(filepath.Join(o.Directory, "app_docs/game.md"), "game"); err != nil {
+				return opencode.Reply{}, err
+			}
+			env.DocumentPath, env.Artifacts = "app_docs/game.md", []string{p, "app_docs/game.md"}
+		}
+		return reply(env), nil
+	}}
+	e, st, root := unbornFixture(t, rt)
+	r, err := e.Start(model.StartRequest{Workflow: "simple_sdlc", Prompt: "build"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := finish(t, e, st, r)
+	if got.Status != "accepted" {
+		t.Fatalf("run: %+v", got)
+	}
+	if count := testGit(t, root, "rev-list", "--count", "HEAD"); count != "3" {
+		t.Fatalf("commits: %s", count)
+	}
+	if parents := strings.Fields(testGit(t, root, "rev-list", "--parents", "--max-parents=0", "HEAD")); len(parents) != 1 {
+		t.Fatalf("root parents: %v", parents)
+	}
+	if err := requireClean(context.Background(), root); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestCorrectionReusesSessionAndPersistsAudit(t *testing.T) {
 	calls := 0
 	rt := &fakeRuntime{}

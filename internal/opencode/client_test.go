@@ -26,13 +26,17 @@ func TestHealthAndPolicy(t *testing.T) {
 		switch r.URL.Path {
 		case "/api/info":
 			fmt.Fprint(w, `{"version":"2.4.1","pid":1,"urls":[],"paths":{"tmp":"/tmp"}}`)
+		case "/api/plugin":
+			fmt.Fprint(w, `{"data":[{"id":"oh-my-opencode-slim","state":{"status":"active"}}]}`)
+		case "/api/agent":
+			fmt.Fprint(w, `{"data":[{"id":"orchestrator","mode":"primary","model":{"providerID":"p","id":"m","variant":"v"}},{"id":"explorer","mode":"subagent"}]}`)
 		case "/api/session":
 			var v map[string]any
 			if err := json.NewDecoder(r.Body).Decode(&v); err != nil {
 				t.Fatal(err)
 			}
 			created = append(created, v)
-			fmt.Fprintf(w, `{"data":{"id":%q}}`, v["id"])
+			json.NewEncoder(w).Encode(map[string]any{"data": v})
 		default:
 			http.NotFound(w, r)
 		}
@@ -49,7 +53,7 @@ func TestHealthAndPolicy(t *testing.T) {
 	}
 	for _, v := range created {
 		role := v["metadata"].(map[string]any)["role"].(string)
-		if v["agent"] != "build" {
+		if v["agent"] != "orchestrator" {
 			t.Fatal(v)
 		}
 		model := v["model"].(map[string]any)
@@ -72,7 +76,7 @@ func TestHealthAndPolicy(t *testing.T) {
 			if rule["action"] == "subagent" && rule["effect"] == "deny" {
 				subagent = true
 			}
-			if rule["action"] == "question" && rule["effect"] == "deny" {
+			if rule["action"] == "question" && rule["effect"] == "allow" {
 				question = true
 			}
 		}
@@ -108,33 +112,39 @@ func TestSendPagesAndCorrelation(t *testing.T) {
 			fmt.Fprint(w, `{"data":{"id":"msg_own","type":"user"}}`)
 		case strings.HasSuffix(r.URL.Path, "/permission"):
 			fmt.Fprint(w, `{"data":[]}`)
+		case strings.HasSuffix(r.URL.Path, "/form"):
+			fmt.Fprint(w, `{"data":[]}`)
 		case strings.HasSuffix(r.URL.Path, "/inbox"):
 			fmt.Fprint(w, `{"data":[]}`)
 		case strings.HasSuffix(r.URL.Path, "/message"):
 			if r.URL.Query().Get("cursor") != "" {
-				fmt.Fprint(w, `{"data":[{"id":"msg_step","type":"assistant","content":[{"type":"text","text":"intermediate"}],"cost":0.2,"tokens":{"input":3,"output":2,"reasoning":0,"cache":{"read":0,"write":0}}},{"id":"msg_own","type":"user"},{"id":"msg_old","type":"assistant","content":[{"type":"text","text":"old"}]}],"cursor":{}}`)
+				fmt.Fprint(w, `{"data":[{"id":"msg_step","type":"assistant","content":[{"type":"text","text":"intermediate"}],"cost":0.2,"tokens":{"input":3,"output":2,"reasoning":0,"cache":{"read":0,"write":0}}},{"id":"msg_own","type":"user","text":"work","metadata":{"factory":"sower-factory"}},{"id":"msg_old","type":"assistant","content":[{"type":"text","text":"old"}]}],"cursor":{}}`)
 				return
 			}
 			polls++
-			if polls == 1 {
-				fmt.Fprint(w, `{"data":[{"id":"msg_old_idle","type":"idle","outcome":"succeeded"},{"id":"msg_olduser","type":"user"}],"cursor":{}}`)
-				return
-			}
 			fmt.Fprint(w, `{"data":[{"id":"msg_idle","type":"idle","outcome":"succeeded"},{"id":"msg_final","type":"assistant","content":[{"type":"text","text":"final"},{"type":"tool","id":"tool_1","name":"read","state":{"status":"completed","input":{"file":"x"},"content":[{"type":"text","text":"ok"}]},"time":{"created":1,"ran":2,"completed":7}}],"cost":0.1,"tokens":{"input":10,"output":4,"reasoning":1,"cache":{"read":2,"write":3}}}],"cursor":{"next":"next page"}}`)
 		case strings.HasSuffix(r.URL.Path, "/wait"):
 			w.WriteHeader(204)
+		case r.URL.Path == "/api/session":
+			fmt.Fprint(w, `{"data":[],"cursor":{}}`)
 		case r.URL.Path == "/api/session/ses_1":
-			fmt.Fprint(w, `{"data":{"id":"ses_1","outcome":"succeeded"}}`)
+			fmt.Fprint(w, `{"data":{"id":"ses_1","outcome":"succeeded","time":{"busy":1,"idle":2}}}`)
 		default:
 			http.Error(w, r.URL.String(), 404)
 		}
 	}))
 	defer s.Close()
 	c := New(Config{URL: s.URL, PollInterval: time.Millisecond})
+	c.retryDelay = func(int) time.Duration { return time.Millisecond }
 	var events []Event
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
-	reply, err := c.Send(ctx, Request{SessionID: "ses_1", MessageID: "msg_own", Text: "work"}, func(e Event) error { events = append(events, e); return nil })
+	reply, err := c.Send(ctx, Request{SessionID: "ses_1", MessageID: "msg_own", Text: "work"}, func(e Event) error {
+		if e.Type != "checkpoint" {
+			events = append(events, e)
+		}
+		return nil
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -144,7 +154,7 @@ func TestSendPagesAndCorrelation(t *testing.T) {
 	if strings.Contains(string(reply.Raw), "msg_old") {
 		t.Fatal(string(reply.Raw))
 	}
-	if len(ids) != 2 || ids[0] != "msg_own" || ids[1] != "msg_own" {
+	if len(ids) != 1 || ids[0] != "msg_own" {
 		t.Fatal(ids)
 	}
 }
@@ -159,6 +169,8 @@ func TestInterruptOwnedInbox(t *testing.T) {
 				t.Error("resume")
 			}
 			fmt.Fprint(w, `{"interrupted":true}`)
+		case strings.HasSuffix(r.URL.Path, "/form"):
+			fmt.Fprint(w, `{"data":[]}`)
 		case strings.HasSuffix(r.URL.Path, "/inbox") && r.Method == "GET":
 			if pending {
 				fmt.Fprint(w, `{"data":[{"id":"msg_owned","type":"user","payload":{"metadata":{"factory":"sower-factory"}}}]}`)
@@ -173,6 +185,10 @@ func TestInterruptOwnedInbox(t *testing.T) {
 			fmt.Fprint(w, `{"data":{"id":"ses_1","time":{"busy":1,"idle":2}}}`)
 		case strings.HasSuffix(r.URL.Path, "/wait"):
 			w.WriteHeader(204)
+		case r.URL.Path == "/api/session":
+			fmt.Fprint(w, `{"data":[],"cursor":{}}`)
+		case strings.HasSuffix(r.URL.Path, "/permission"):
+			fmt.Fprint(w, `{"data":[]}`)
 		default:
 			t.Errorf("unexpected %s %s", r.Method, r.URL)
 			http.NotFound(w, r)
@@ -193,8 +209,14 @@ func TestFailureAndBounds(t *testing.T) {
 					fmt.Fprint(w, `{"data":{"id":"msg_1"}}`)
 				case strings.HasSuffix(r.URL.Path, "/permission"):
 					fmt.Fprint(w, `{"data":[]}`)
+				case strings.HasSuffix(r.URL.Path, "/form"):
+					fmt.Fprint(w, `{"data":[]}`)
+				case strings.HasSuffix(r.URL.Path, "/inbox"):
+					fmt.Fprint(w, `{"data":[]}`)
 				case strings.HasSuffix(r.URL.Path, "/message"):
 					fmt.Fprintf(w, `{"data":[{"id":"msg_idle","type":"idle","outcome":%q},{"id":"msg_1","type":"user"}],"cursor":{}}`, outcome)
+				case r.URL.Path == "/api/session":
+					fmt.Fprint(w, `{"data":[],"cursor":{}}`)
 				default:
 					http.NotFound(w, r)
 				}
@@ -215,7 +237,7 @@ func TestFailureAndBounds(t *testing.T) {
 func TestBridge(t *testing.T) {
 	dir := t.TempDir()
 	binary := filepath.Join(dir, "fake-opencode")
-	script := "#!/bin/sh\nif [ \"$1 $2 $3\" = 'api GET /api/info' ]; then printf '{\"version\":\"2.4.1\"}'; exit 0; fi\nexit 1\n"
+	script := "#!/bin/sh\ncase \"$3\" in\n/api/info) printf '{\"version\":\"2.4.1\"}';;\n/api/plugin*) printf '{\"data\":[{\"id\":\"oh-my-opencode-slim\",\"state\":{\"status\":\"active\"}}]}';;\n/api/agent*) printf '{\"data\":[{\"id\":\"orchestrator\",\"mode\":\"primary\"},{\"id\":\"explorer\",\"mode\":\"subagent\"}]}';;\n*) exit 1;;\nesac\n"
 	if err := os.WriteFile(binary, []byte(script), 0700); err != nil {
 		t.Fatal(err)
 	}
@@ -262,7 +284,9 @@ func TestRoleRules(t *testing.T) {
 	for _, tc := range []struct{ role, action, path, want string }{
 		{"planner", "edit", "specs/task.md", "allow"}, {"planner", "edit", "src/main.go", "deny"}, {"scout", "edit", "src/main.go", "deny"}, {"reviewer", "shell", "echo hello", "deny"}, {"documenter", "shell", "echo hello", "deny"}, {"planner", "shell", "echo hello", "deny"}, {"scout", "shell", "echo hello", "deny"},
 		{"builder", "edit", "src/main.go", "allow"}, {"builder", "edit", "config/app.json", "allow"}, {"builder", "edit", ".git/config", "deny"}, {"builder", "edit", ".opencode/config.json", "deny"}, {"builder", "edit", "grader/check.go", "deny"}, {"builder", "edit", ".grader/config.json", "deny"}, {"builder", "edit", "internal/factory/engine.go", "deny"}, {"builder", "edit", ".sower-factory.json", "deny"}, {"builder", "edit", "AGENTS.md", "deny"}, {"builder", "shell", "git commit -m x", "deny"}, {"builder", "shell", "go test ./...", "allow"},
-		{"documenter", "edit", "docs/guide.md", "allow"}, {"documenter", "edit", "main.go", "deny"}, {"documenter", "edit", ".opencode/instructions.md", "deny"}, {"documenter", "edit", "grader/README.md", "deny"}, {"documenter", "edit", ".grader/README.md", "deny"}, {"builder", "read", "nested/.env.production", "deny"}, {"builder", "subagent", "explore", "deny"}, {"builder", "question", "*", "deny"}, {"builder", "some_plugin", "*", "deny"}, {"scout", "edit", "/handoff/result.md", "allow"}, {"scout", "external_directory", "/handoff/*", "allow"}, {"scout", "external_directory", "/other/*", "deny"},
+		{"documenter", "edit", "docs/guide.md", "allow"}, {"documenter", "edit", "main.go", "deny"}, {"documenter", "edit", ".opencode/instructions.md", "deny"}, {"documenter", "edit", "grader/README.md", "deny"}, {"documenter", "edit", ".grader/README.md", "deny"}, {"builder", "read", "nested/.env.production", "deny"}, {"builder", "subagent", "explore", "deny"}, {"builder", "question", "*", "allow"}, {"builder", "some_plugin", "*", "deny"}, {"scout", "edit", "/handoff/result.md", "allow"}, {"scout", "external_directory", "/handoff/*", "allow"}, {"scout", "external_directory", "/other/*", "deny"},
+		{"builder", "subagent", "explorer", "allow"}, {"builder", "subagent", "fixer", "allow"}, {"builder", "subagent", "oracle", "allow"}, {"builder", "subagent", "designer", "allow"}, {"builder", "subagent", "observer", "allow"}, {"planner", "subagent", "explorer", "deny"}, {"builder", "task_status", "*", "allow"}, {"builder", "task_reply", "*", "allow"}, {"builder", "task_cancel", "*", "allow"}, {"reviewer", "task_status", "*", "deny"},
+		{"planner", "question", "*", "allow"}, {"scout", "question", "*", "allow"}, {"reviewer", "question", "*", "allow"}, {"documenter", "question", "*", "allow"}, {"resolver", "question", "*", "deny"}, {"resolver", "skill", "ponytail", "allow"}, {"resolver", "skill", "other", "deny"}, {"resolver", "read", "src/main.go", "allow"}, {"resolver", "glob", "*", "allow"}, {"resolver", "grep", "*", "allow"}, {"resolver", "webfetch", "*", "deny"}, {"resolver", "websearch", "*", "deny"}, {"resolver", "edit", "/handoff/result.md", "deny"}, {"resolver", "external_directory", "/handoff/*", "deny"}, {"resolver", "shell", "*", "deny"}, {"resolver", "subagent", "explorer", "deny"},
 	} {
 		if got := effect(permissions(tc.role, "/repo", "/handoff"), tc.action, tc.path); got != tc.want {
 			t.Errorf("%s %s %s: %s want %s", tc.role, tc.action, tc.path, got, tc.want)
@@ -278,6 +302,8 @@ func TestCallbackFailureInterrupts(t *testing.T) {
 			fmt.Fprint(w, `{"data":{"id":"msg_1"}}`)
 		case strings.HasSuffix(r.URL.Path, "/permission"):
 			fmt.Fprint(w, `{"data":[]}`)
+		case strings.HasSuffix(r.URL.Path, "/form"):
+			fmt.Fprint(w, `{"data":[]}`)
 		case strings.HasSuffix(r.URL.Path, "/message"):
 			fmt.Fprint(w, `{"data":[{"id":"msg_a","type":"assistant","content":[{"type":"tool","id":"tool_1","name":"read","state":{"status":"running","input":{}},"time":{"created":1}}]},{"id":"msg_1","type":"user"}],"cursor":{}}`)
 		case strings.HasSuffix(r.URL.Path, "/interrupt"):
@@ -289,12 +315,19 @@ func TestCallbackFailureInterrupts(t *testing.T) {
 			fmt.Fprint(w, `{"data":[]}`)
 		case strings.HasSuffix(r.URL.Path, "/wait"):
 			w.WriteHeader(204)
+		case r.URL.Path == "/api/session":
+			fmt.Fprint(w, `{"data":[],"cursor":{}}`)
 		default:
 			http.NotFound(w, r)
 		}
 	}))
 	defer s.Close()
-	_, err := New(Config{URL: s.URL}).Send(context.Background(), Request{SessionID: "ses_1", MessageID: "msg_1"}, func(Event) error { return fmt.Errorf("callback failed") })
+	_, err := New(Config{URL: s.URL}).Send(context.Background(), Request{SessionID: "ses_1", MessageID: "msg_1"}, func(e Event) error {
+		if e.Type == "checkpoint" {
+			return nil
+		}
+		return fmt.Errorf("callback failed")
+	})
 	if err == nil || err.Error() != "callback failed" || !interrupted {
 		t.Fatalf("err=%v interrupted=%v", err, interrupted)
 	}
@@ -303,12 +336,15 @@ func TestCallbackFailureInterrupts(t *testing.T) {
 func TestBridgeArgumentsAndCancellation(t *testing.T) {
 	dir := t.TempDir()
 	binary := filepath.Join(dir, "fake-opencode")
-	script := "#!/bin/sh\nif [ \"$1 $2 $3\" = 'api POST /api/session' ] && [ \"$4\" = '--data' ]; then printf '{\"data\":{\"id\":\"ses_bridge\"}}'; exit 0; fi\nexec /bin/sleep 30\n"
+	script := "#!/bin/sh\ncase \"$3\" in\n/api/info) printf '{\"version\":\"2.4.1\"}';;\n/api/plugin*) printf '{\"data\":[{\"id\":\"oh-my-opencode-slim\",\"state\":{\"status\":\"active\"}}]}';;\n/api/agent*) printf '{\"data\":[{\"id\":\"orchestrator\",\"mode\":\"primary\",\"model\":{\"providerID\":\"p\",\"id\":\"m\"}},{\"id\":\"explorer\",\"mode\":\"subagent\"}]}';;\n/api/session) [ \"$1 $2\" = 'api POST' ] && [ \"$4\" = '--data' ] && printf '{\"data\":%s}' \"$5\";;\n*) exec /bin/sleep 30;;\nesac\n"
 	if err := os.WriteFile(binary, []byte(script), 0700); err != nil {
 		t.Fatal(err)
 	}
 	c := New(Config{Binary: binary, Directory: dir})
 	if _, err := c.Create(context.Background(), SessionOptions{ID: "ses_bridge", Role: "scout", Directory: dir}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(binary, []byte("#!/bin/sh\nexec /bin/sleep 30\n"), 0700); err != nil {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
@@ -409,6 +445,10 @@ func TestUnownedInboxAndApprovalFailClosed(t *testing.T) {
 			fmt.Fprint(w, `{"data":{"id":"msg_1"}}`)
 		case strings.HasSuffix(r.URL.Path, "/permission"):
 			fmt.Fprint(w, `{"data":[{"id":"per_1","action":"shell"}]}`)
+		case strings.HasSuffix(r.URL.Path, "/form"):
+			fmt.Fprint(w, `{"data":[]}`)
+		case r.URL.Path == "/api/session":
+			fmt.Fprint(w, `{"data":[],"cursor":{}}`)
 		default:
 			http.NotFound(w, r)
 		}

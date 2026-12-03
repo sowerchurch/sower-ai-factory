@@ -6,7 +6,7 @@ func Agents() []model.Agent {
 	return []model.Agent{
 		{Name: "scout", Purpose: "Investigate the repository", Writes: []string{"handoff"}},
 		{Name: "planner", Purpose: "Plan the requested change", Writes: []string{"specs/**", "handoff"}},
-		{Name: "builder", Purpose: "Implement the requested change", Writes: []string{"repository", "handoff"}},
+		{Name: "builder", Purpose: "Orchestrator implements with native specialists", Writes: []string{"repository", "handoff"}},
 		{Name: "reviewer", Purpose: "Review the implementation", Writes: []string{"handoff"}},
 		{Name: "documenter", Purpose: "Document the change", Writes: []string{"*.md", "docs/**", "app_docs/**", "handoff"}},
 	}
@@ -14,7 +14,7 @@ func Agents() []model.Agent {
 
 func Workflows() []model.Workflow {
 	return []model.Workflow{
-		{Name: "prompt", Title: "Prompt", Description: "Run one role with its gates; no tests or commits"},
+		{Name: "prompt", Title: "Prompt", Description: "Run one factory stage through OMO Slim Orchestrator; no tests or commits"},
 		{Name: "scout", Title: "Scout", Description: "Investigate and report; no tests or commits", Agents: []string{"scout"}},
 		{Name: "plan", Title: "Plan", Description: "Write a plan and spec; no tests or commits", Agents: []string{"planner"}},
 		{Name: "build", Title: "Build", Description: "Build with change gates; no deterministic tests or commits", Agents: []string{"builder"}},

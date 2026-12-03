@@ -48,23 +48,94 @@ type StartRequest struct {
 }
 
 type Run struct {
-	ID          string            `json:"id"`
-	Workflow    string            `json:"workflow"`
-	Prompt      string            `json:"prompt"`
-	Agent       string            `json:"agent,omitempty"`
-	ProjectDir  string            `json:"project_dir"`
-	ArtifactDir string            `json:"artifact_dir"`
-	Status      string            `json:"status"`
-	Error       string            `json:"error,omitempty"`
-	CreatedAt   string            `json:"created_at"`
-	UpdatedAt   string            `json:"updated_at"`
-	FinishedAt  string            `json:"finished_at,omitempty"`
-	Baseline    string            `json:"baseline,omitempty"`
-	Runtime     string            `json:"runtime"`
-	Phases      []Phase           `json:"phases"`
-	Sessions    map[string]string `json:"sessions"`
-	Tokens      int64             `json:"tokens"`
-	Cost        float64           `json:"cost"`
+	ID           string            `json:"id"`
+	Workflow     string            `json:"workflow"`
+	Prompt       string            `json:"prompt"`
+	Agent        string            `json:"agent,omitempty"`
+	ProjectDir   string            `json:"project_dir"`
+	ArtifactDir  string            `json:"artifact_dir"`
+	Status       string            `json:"status"`
+	Error        string            `json:"error,omitempty"`
+	CreatedAt    string            `json:"created_at"`
+	UpdatedAt    string            `json:"updated_at"`
+	FinishedAt   string            `json:"finished_at,omitempty"`
+	Baseline     string            `json:"baseline,omitempty"`
+	Runtime      string            `json:"runtime"`
+	RuntimeAgent string            `json:"runtime_agent,omitempty"`
+	Phases       []Phase           `json:"phases"`
+	Sessions     map[string]string `json:"sessions"`
+	Tokens       int64             `json:"tokens"`
+	Cost         float64           `json:"cost"`
+	Questions    []Question        `json:"questions,omitempty"`
+	Connection   *ConnectionState  `json:"connection,omitempty"`
+	Checkpoint   *Checkpoint       `json:"checkpoint,omitempty"`
+}
+
+type ConnectionState struct {
+	Attempt     int    `json:"attempt"`
+	NextRetryAt string `json:"next_retry_at"`
+	Error       string `json:"error"`
+}
+
+type TreeState struct {
+	Head    string
+	HeadRef string
+	Index   string
+	Files   map[string]string
+}
+
+type Checkpoint struct {
+	Version     int               `json:"version"`
+	Fingerprint string            `json:"fingerprint"`
+	Initial     TreeState         `json:"initial"`
+	Current     TreeState         `json:"current"`
+	Remaining   int64             `json:"remaining_ns"`
+	Phases      []PhaseCheckpoint `json:"phases"`
+}
+
+type PhaseCheckpoint struct {
+	PhaseID          string          `json:"phase_id"`
+	Kind             string          `json:"kind"`
+	Owner            string          `json:"owner"`
+	Input            string          `json:"input"`
+	Before           TreeState       `json:"before"`
+	After            TreeState       `json:"after"`
+	Finished         bool            `json:"finished"`
+	Normal           bool            `json:"normal"`
+	Error            string          `json:"error,omitempty"`
+	Envelope         Envelope        `json:"envelope"`
+	Session          string          `json:"session,omitempty"`
+	SessionCreated   bool            `json:"session_created"`
+	Message          string          `json:"message,omitempty"`
+	Prompt           string          `json:"prompt,omitempty"`
+	Attempt          int             `json:"attempt,omitempty"`
+	FamilyBaseline   json.RawMessage `json:"family_baseline,omitempty"`
+	AccountedMessage string          `json:"accounted_message,omitempty"`
+}
+
+type Question struct {
+	ID              string             `json:"id"`
+	SessionID       string             `json:"session_id"`
+	PhaseID         string             `json:"phase_id"`
+	Form            json.RawMessage    `json:"form"`
+	Status          string             `json:"status"`
+	ResolverSession string             `json:"resolver_session,omitempty"`
+	ReviewSession   string             `json:"review_session,omitempty"`
+	Checks          []string           `json:"checks,omitempty"`
+	Category        string             `json:"category,omitempty"`
+	Plan            []string           `json:"plan,omitempty"`
+	Evidence        []QuestionEvidence `json:"evidence,omitempty"`
+	Reason          string             `json:"reason,omitempty"`
+	Unknowns        []string           `json:"unknowns,omitempty"`
+	Answer          map[string]any     `json:"answer,omitempty"`
+	AnsweredBy      string             `json:"answered_by,omitempty"`
+	CreatedAt       string             `json:"created_at"`
+	UpdatedAt       string             `json:"updated_at"`
+}
+
+type QuestionEvidence struct {
+	Source string `json:"source"`
+	Quote  string `json:"quote"`
 }
 
 type Phase struct {

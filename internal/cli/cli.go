@@ -242,7 +242,7 @@ func repositoryLock(cfg model.Config) (*os.File, error) {
 			return fail(e)
 		}
 		for _, r := range runs {
-			if r.Status == "running" {
+			if r.Status == "running" || r.Status == "waiting_for_connection" {
 				return fail(fmt.Errorf("previous run may be active; restart with --state-dir %s", previous))
 			}
 		}

@@ -1,4 +1,4 @@
-# Documenter Agent
+# Documenter stage contract
 
 ## Purpose
 

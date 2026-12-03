@@ -1,4 +1,4 @@
-# Reviewer Agent
+# Reviewer stage contract
 
 ## Purpose
 

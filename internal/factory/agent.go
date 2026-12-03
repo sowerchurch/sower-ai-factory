@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/sowerchurch/sower-ai-factory/internal/model"
 	"github.com/sowerchurch/sower-ai-factory/internal/opencode"
@@ -18,18 +19,6 @@ import (
 //go:embed prompts/*.txt
 var prompts embed.FS
 
-func (e *Engine) begin(r *model.Run, name, kind, owner string) (*model.Phase, error) {
-	phaseID, err := id("phase_")
-	if err != nil {
-		return nil, err
-	}
-	r.Phases = append(r.Phases, model.Phase{ID: phaseID, Name: name, Kind: kind, Owner: owner, Status: "running", StartedAt: now()})
-	p := &r.Phases[len(r.Phases)-1]
-	if err = e.save(r, p.ID, "phase", "started", map[string]string{"name": name}); err != nil {
-		return nil, err
-	}
-	return p, nil
-}
 func (e *Engine) end(r *model.Run, p *model.Phase, cause error) error {
 	if errors.Is(cause, errPersistence) {
 		return cause
@@ -47,17 +36,23 @@ func (e *Engine) end(r *model.Run, p *model.Phase, cause error) error {
 }
 
 func (e *Engine) agent(ctx context.Context, r *model.Run, name, role string, previous model.Envelope) (out model.Envelope, retErr error) {
-	p, err := e.begin(r, name, "agent", role)
+	p, cp, done, err := e.enter(r, name, "agent", role, previous)
 	if err != nil {
 		return out, err
 	}
+	if done {
+		return cp.Envelope, replay(cp)
+	}
+	resuming := cp.Message != ""
 	defer func() {
-		if err := e.end(r, p, retErr); err != nil {
+		if err := e.complete(r, p, cp, out, retErr, retErr); err != nil {
 			retErr = errors.Join(retErr, err)
 		}
 	}()
-	before, err := e.checkTree(ctx)
-	if err != nil {
+	before := cp.Before
+	if resuming {
+		e.tree = r.Checkpoint.Current
+	} else if _, err := e.checkTree(ctx); err != nil {
 		return out, err
 	}
 	handoff := filepath.Join(r.ArtifactDir, "handoff")
@@ -74,61 +69,160 @@ func (e *Engine) agent(ctx context.Context, r *model.Run, name, role string, pre
 		return out, err
 	}
 	replace := strings.NewReplacer("{{prompt}}", r.Prompt, "{{previous_envelope}}", string(prev), "{{context_handoff_dir}}", handoff)
-	restrictions := "\nDelegation and subagents are unavailable. Do not modify Git HEAD or index. "
-	if role != "builder" {
-		restrictions += "Shell access is unavailable; use permitted tools. "
+	restrictions := "\nThis is a factory stage contract for the installed OMO Slim Orchestrator, not a replacement agent identity. Do not modify Git HEAD or index. "
+	restrictions += "If you need clarification, use the native question tool and wait for its answer; do not ask in prose or invent product requirements. Specialists must report unresolved questions to you rather than ask the user themselves. The factory routes native questions through a separate read-only Ponytail resolver, then the operator if needed. "
+	if role == "builder" {
+		restrictions += "Use native specialists for non-trivial work: explorer for discovery, designer for UI, fixer for bounded implementation, and oracle or observer when needed. Relay the stage's scope and Git restrictions to every specialist. Reconcile all specialists and verify the combined changes before returning the final JSON report. "
+		if e.cfg.TestCommand != "" {
+			restrictions += fmt.Sprintf("Configured test command: %q. ", e.cfg.TestCommand)
+		}
+	} else {
+		restrictions += "This constrained stage forbids shell access and delegation; use permitted tools. "
 	}
-	text := replace.Replace(system) + restrictions + "\n\n" + replace.Replace(user)
+	text := restrictions + "\n\n" + replace.Replace(system) + "\n\n" + replace.Replace(user)
+	var resumeBudget func()
+	waits := map[string]opencode.ConnectionEvent{}
+	defer func() {
+		if resumeBudget != nil {
+			resumeBudget()
+		}
+	}()
+	sendCtx := opencode.WithSuspend(ctx, e.suspending)
+	observe := func(ev opencode.ConnectionEvent) error {
+		source := ev.Source
+		if source == "" {
+			source = "transport"
+		}
+		if ev.Waiting {
+			waits[source] = ev
+			if resumeBudget == nil {
+				if budget := budgetFrom(ctx); budget != nil {
+					resumeBudget = budget.pause()
+				}
+			}
+		} else {
+			delete(waits, source)
+		}
+		if len(waits) == 0 {
+			if resumeBudget != nil {
+				resumeBudget()
+				resumeBudget = nil
+			}
+			r.Status, r.Connection = "running", nil
+		} else {
+			for _, wait := range waits {
+				r.Connection = &model.ConnectionState{Attempt: wait.Attempt, NextRetryAt: wait.RetryAt.UTC().Format(time.RFC3339Nano), Error: wait.Error}
+				break
+			}
+			r.Status = "waiting_for_connection"
+		}
+		return e.save(r, p.ID, "connection", r.Status, r.Connection)
+	}
+	sendCtx = observerContext(sendCtx, observe)
 	session := r.Sessions[role]
+	modelName := e.cfg.Model
+	if override := e.cfg.Agents[role].Model; override != "" {
+		modelName = override
+	}
+	existingSession := session != ""
 	if session == "" {
 		session, err = id("ses_sower_")
 		if err != nil {
 			return out, err
 		}
 		r.Sessions[role] = session
-		if err = e.save(r, p.ID, "session", "intended", map[string]string{"role": role, "session": session}); err != nil {
-			return out, err
-		}
-		modelName := e.cfg.Model
-		if override := e.cfg.Agents[role].Model; override != "" {
-			modelName = override
-		}
-		created, err := e.rt.Create(ctx, opencode.SessionOptions{ID: session, RunID: r.ID, Role: role, Model: modelName, Directory: e.cfg.ProjectDir, HandoffDir: handoff})
-		if err != nil {
-			return out, err
-		}
-		if created != session {
-			return out, errors.New("runtime changed intended session ID")
-		}
 	}
-	for attempt := 1; attempt <= e.cfg.MaxAttempts; attempt++ {
-		if _, err = e.checkTree(ctx); err != nil {
-			return out, err
+	r.RuntimeAgent = "orchestrator"
+	startAttempt := 1
+	if resuming {
+		if session != cp.Session {
+			return out, errors.New("recovery session identity mismatch")
 		}
-		p.Attempt = attempt
+		startAttempt, text = cp.Attempt, cp.Prompt
+	} else {
 		message, err := id("msg_")
 		if err != nil {
 			return out, err
 		}
-		promptFile := filepath.Join(r.ArtifactDir, fmt.Sprintf("%s-%d-prompt.txt", p.ID, attempt))
-		if err = os.WriteFile(promptFile, []byte(text), 0600); err != nil {
+		promptFile := filepath.Join(r.ArtifactDir, fmt.Sprintf("%s-1-prompt.txt", p.ID))
+		if err := os.WriteFile(promptFile, []byte(text), 0600); err != nil {
 			return out, err
 		}
+		p.Attempt = 1
+		cp.Session, cp.Message, cp.Prompt, cp.Attempt, cp.SessionCreated = session, message, text, 1, existingSession
+		if err := e.save(r, p.ID, "message", "prepared", map[string]string{"session": session, "message": message, "prompt": promptFile}); err != nil {
+			return out, err
+		}
+	}
+	created, err := e.rt.Create(sendCtx, opencode.SessionOptions{ID: session, RunID: r.ID, Role: role, Model: modelName, Directory: e.cfg.ProjectDir, HandoffDir: handoff, Resume: cp.SessionCreated})
+	if err != nil {
+		return out, err
+	}
+	if created != session {
+		return out, errors.New("runtime changed intended session ID")
+	}
+	cp.SessionCreated = true
+	if err := e.save(r, p.ID, "session", "verified", map[string]string{"role": role, "session": session}); err != nil {
+		return out, err
+	}
+	if r.Status == "waiting_for_connection" {
+		if err := observe(opencode.ConnectionEvent{}); err != nil {
+			return out, err
+		}
+	}
+	for attempt := startAttempt; attempt <= e.cfg.MaxAttempts; attempt++ {
+		if !resuming && attempt > startAttempt {
+			if _, err = e.checkTree(ctx); err != nil {
+				return out, err
+			}
+		}
+		p.Attempt = attempt
+		message := cp.Message
+		if attempt > startAttempt {
+			message, err = id("msg_")
+			if err != nil {
+				return out, err
+			}
+		}
+		promptFile := filepath.Join(r.ArtifactDir, fmt.Sprintf("%s-%d-prompt.txt", p.ID, attempt))
+		if attempt > startAttempt {
+			if err = os.WriteFile(promptFile, []byte(text), 0600); err != nil {
+				return out, err
+			}
+		}
+		if attempt > startAttempt {
+			cp.FamilyBaseline = nil
+		}
+		cp.Session, cp.Message, cp.Prompt, cp.Attempt = session, message, text, attempt
 		if err = e.save(r, p.ID, "message", "sending", map[string]string{"session": session, "message": message, "prompt": promptFile}); err != nil {
 			return out, err
 		}
 		var callbackErr error
-		reply, err := e.rt.Send(ctx, opencode.Request{SessionID: session, MessageID: message, Text: text}, func(ev opencode.Event) error {
+		reply, err := e.rt.Send(sendCtx, opencode.Request{SessionID: session, MessageID: message, Text: text, Resume: resuming, FamilyBaseline: cp.FamilyBaseline}, func(ev opencode.Event) error {
 			if callbackErr == nil {
-				callbackErr = e.save(r, p.ID, "runtime", ev.Name, ev.Payload)
+				if ev.Type == "question" {
+					callbackErr = e.handleQuestion(sendCtx, r, p.ID, ev.Payload)
+				} else if ev.Type == "checkpoint" && ev.Name == "family_baseline" {
+					cp.FamilyBaseline = append(json.RawMessage(nil), ev.Payload...)
+					callbackErr = e.save(r, p.ID, "checkpoint", ev.Name, ev.Payload)
+				} else {
+					callbackErr = e.save(r, p.ID, "runtime", ev.Name, ev.Payload)
+				}
 			}
 			return callbackErr
 		})
+		resuming = false
 		if err != nil || callbackErr != nil {
 			return out, errors.Join(err, callbackErr)
 		}
-		r.Tokens += reply.Tokens
-		r.Cost += reply.Cost
+		if cp.AccountedMessage != message {
+			r.Tokens += reply.Tokens
+			r.Cost += reply.Cost
+			cp.AccountedMessage = message
+			if err := e.save(r, p.ID, "message", "accounted", map[string]string{"message": message}); err != nil {
+				return out, err
+			}
+		}
 		if err = os.WriteFile(filepath.Join(r.ArtifactDir, fmt.Sprintf("%s-%d-reply.txt", p.ID, attempt)), []byte(reply.Text), 0600); err != nil {
 			return out, err
 		}

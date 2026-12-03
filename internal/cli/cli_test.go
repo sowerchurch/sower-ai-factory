@@ -81,6 +81,17 @@ func TestRepositoryLockAndPreviousState(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if err = s.Save(model.Run{ID: "run1", Status: "waiting_for_connection"}, model.Event{Type: "waiting"}); err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	if _, err = repositoryLock(cfg); err == nil || !strings.Contains(err.Error(), first) {
+		t.Fatalf("waiting run allowed new state directory: %v", err)
+	}
+	s, err = store.Open(first)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err = s.Save(model.Run{ID: "run1", Status: "done"}, model.Event{Type: "done"}); err != nil {
 		t.Fatal(err)
 	}

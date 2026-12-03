@@ -14,16 +14,19 @@ import (
 )
 
 func (e *Engine) command(ctx context.Context, r *model.Run, name, command string) (out model.Envelope, retErr error) {
-	phase, err := e.begin(r, name, "code", "quality")
+	phase, cp, replayed, err := e.enter(r, name, "code", "quality", []string{name, command})
 	if err != nil {
 		return model.Envelope{}, err
+	}
+	if replayed {
+		return cp.Envelope, replay(cp)
 	}
 	var phaseErr error
 	defer func() {
 		if retErr != nil {
 			phaseErr = retErr
 		}
-		if err := e.end(r, phase, phaseErr); err != nil {
+		if err := e.complete(r, phase, cp, out, retErr, phaseErr); err != nil {
 			retErr = errors.Join(retErr, err)
 		}
 	}()

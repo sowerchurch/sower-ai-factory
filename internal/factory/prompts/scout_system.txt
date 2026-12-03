@@ -1,4 +1,4 @@
-# Scout Agent
+# Scout stage contract
 
 ## Purpose
 

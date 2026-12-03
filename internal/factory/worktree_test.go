@@ -45,6 +45,96 @@ func testRepo(t *testing.T) string {
 	return root
 }
 
+func unbornRepo(t *testing.T) string {
+	t.Helper()
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	testGit(t, root, "init", "-q")
+	testGit(t, root, "config", "user.name", "Test")
+	testGit(t, root, "config", "user.email", "test@example.com")
+	testGit(t, root, "config", "commit.gpgsign", "false")
+	return root
+}
+
+func TestUnbornSnapshotAndCommitSafety(t *testing.T) {
+	ctx := context.Background()
+	root := unbornRepo(t)
+	before := snapshot(t, root)
+	if before.Head != "" || before.HeadRef == "" {
+		t.Fatalf("unborn snapshot: %+v", before)
+	}
+	testGit(t, root, "symbolic-ref", "HEAD", "refs/heads/other")
+	other := snapshot(t, root)
+	if len(validateWrites(root, "builder", before, other)) == 0 {
+		t.Fatal("unborn branch switch accepted")
+	}
+	testFile(t, root, "owned", []byte("owned"))
+	expected := snapshot(t, root)
+	if _, err := commitOwned(ctx, commitRequest{Root: root, Message: "bad", Before: before, Expected: expected}); err == nil {
+		t.Fatal("commit accepted changed branch")
+	}
+	before = other
+	expected = snapshot(t, root)
+	testFile(t, root, "operator", []byte("keep"))
+	if _, err := commitOwned(ctx, commitRequest{Root: root, Message: "bad", Before: before, Expected: expected}); err == nil {
+		t.Fatal("commit accepted unrelated file")
+	}
+	if data, err := os.ReadFile(filepath.Join(root, "operator")); err != nil || string(data) != "keep" {
+		t.Fatalf("operator file changed: %q %v", data, err)
+	}
+	if err := os.Remove(filepath.Join(root, "operator")); err != nil {
+		t.Fatal(err)
+	}
+	testGit(t, root, "add", "owned")
+	if _, err := commitOwned(ctx, commitRequest{Root: root, Message: "bad", Before: before, Expected: snapshot(t, root)}); err == nil {
+		t.Fatal("commit accepted changed index")
+	}
+	testGit(t, root, "commit", "-qm", "external")
+	after := snapshot(t, root)
+	if len(validateWrites(root, "builder", before, after)) == 0 {
+		t.Fatal("external first commit accepted")
+	}
+	root = unbornRepo(t)
+	before = snapshot(t, root)
+	testGit(t, root, "commit", "--allow-empty", "-qm", "external")
+	after = snapshot(t, root)
+	if before.Index != after.Index || len(validateWrites(root, "scout", before, after)) != 1 {
+		t.Fatal("external empty root commit not detected")
+	}
+}
+
+func TestUnbornInvalidHead(t *testing.T) {
+	for _, kind := range []string{"detached-missing", "malformed-head", "malformed-ref", "missing-object", "non-commit", "ref-loop", "non-branch"} {
+		t.Run(kind, func(t *testing.T) {
+			root := unbornRepo(t)
+			ref := testGit(t, root, "symbolic-ref", "HEAD")
+			gitdir := filepath.Join(root, ".git")
+			switch kind {
+			case "detached-missing":
+				testFile(t, gitdir, "HEAD", []byte(strings.Repeat("1", 40)+"\n"))
+			case "malformed-head":
+				testFile(t, gitdir, "HEAD", []byte("not a ref\n"))
+			case "malformed-ref":
+				testFile(t, gitdir, ref, []byte("broken\n"))
+			case "missing-object":
+				testFile(t, gitdir, ref, []byte(strings.Repeat("1", 40)+"\n"))
+			case "non-commit":
+				blob := testGit(t, root, "hash-object", "-w", "--stdin")
+				testFile(t, gitdir, ref, []byte(blob+"\n"))
+			case "ref-loop":
+				testFile(t, gitdir, ref, []byte("ref: "+ref+"\n"))
+			case "non-branch":
+				testFile(t, gitdir, "HEAD", []byte("ref: refs/tags/missing\n"))
+			}
+			if _, err := takeSnapshot(context.Background(), root); err == nil {
+				t.Fatal("invalid HEAD accepted")
+			}
+		})
+	}
+}
+
 func snapshot(t *testing.T, root string) treeState {
 	t.Helper()
 	s, err := takeSnapshot(context.Background(), root)

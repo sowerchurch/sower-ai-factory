@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"time"
@@ -20,18 +21,24 @@ import (
 var ErrBusy = errors.New("factory already has an active run")
 var ErrInvalid = errors.New("invalid factory request")
 var errPersistence = errors.New("factory persistence failed")
+var ErrQuestionStale = errors.New("question is no longer waiting for an answer")
 
 type Engine struct {
-	cfg      model.Config
-	st       *store.Store
-	rt       Runtime
-	mu       sync.Mutex
-	active   string
-	cancel   context.CancelFunc
-	done     chan struct{}
-	closed   bool
-	tree     treeState
-	closeErr error
+	cfg        model.Config
+	st         *store.Store
+	rt         Runtime
+	mu         sync.Mutex
+	active     string
+	cancel     context.CancelFunc
+	done       chan struct{}
+	closed     bool
+	tree       treeState
+	closeErr   error
+	questions  map[string]*questionWait
+	budget     *executionContext
+	position   int
+	suspend    bool
+	cancelling bool
 }
 
 func now() string { return time.Now().UTC().Format(time.RFC3339Nano) }
@@ -49,6 +56,10 @@ func (e *Engine) runtimeID() string {
 	return "local-service"
 }
 func (e *Engine) save(r *model.Run, phase, typ, name string, payload any) error {
+	if r.Checkpoint != nil && e.budget != nil {
+		r.Checkpoint.Remaining = int64(e.budget.left())
+		r.Checkpoint.Current = e.tree
+	}
 	b, err := json.Marshal(payload)
 	if err != nil {
 		return err
@@ -80,18 +91,90 @@ func New(ctx context.Context, cfg model.Config, st *store.Store, rt Runtime) (*E
 	if err != nil {
 		return nil, err
 	}
+	var recovering *model.Run
 	for i := range runs {
 		r := &runs[i]
-		if r.Status != "running" {
+		if r.Status != "running" && r.Status != "waiting_for_connection" {
 			continue
 		}
+		if recovering != nil {
+			return nil, errors.New("cannot recover multiple active runs")
+		}
+		recovering = r
+	}
+	if recovering != nil {
+		r := recovering
 		if r.Runtime != e.runtimeID() {
 			return nil, fmt.Errorf("cannot recover run %s: runtime identity mismatch", r.ID)
+		}
+		if r.Checkpoint != nil {
+			cp := r.Checkpoint
+			key, keyErr := e.configFingerprint()
+			actual, treeErr := takeSnapshot(ctx, e.cfg.ProjectDir)
+			reason := ""
+			if keyErr != nil || treeErr != nil || cp.Version != 2 || key != cp.Fingerprint || r.ProjectDir != e.cfg.ProjectDir {
+				reason = "recovery configuration, template or project mismatch"
+			}
+			active := 0
+			for i := range cp.Phases {
+				phase := &cp.Phases[i]
+				if !phase.Finished {
+					active++
+					if i != len(cp.Phases)-1 || phase.Kind != "agent" || phase.Message == "" || phase.Session == "" || phase.Attempt < 1 {
+						reason = "active phase outcome unknown; side effects will not be rerun"
+					}
+				}
+			}
+			if active > 1 {
+				reason = "multiple active phase checkpoints"
+			}
+			if reason == "" && active == 0 && !reflect.DeepEqual(actual, cp.Current) {
+				reason = "recovery checkout mismatch"
+			}
+			if reason == "" && active == 1 && (actual.Head != cp.Current.Head || actual.HeadRef != cp.Current.HeadRef || actual.Index != cp.Current.Index) {
+				reason = "recovery HEAD or index mismatch"
+			}
+			if cp.Remaining <= 0 {
+				reason = "recovery active-work budget exhausted"
+			}
+			if reason == "" {
+				budget, cancel := newExecutionContext(time.Duration(cp.Remaining))
+				e.budget, e.active, e.cancel, e.done = budget, r.ID, cancel, make(chan struct{})
+				go e.run(budget, *r, cp.Initial)
+				return e, nil
+			}
+			if err := errors.Join(e.settleCommands(r), e.settle(r)); err != nil {
+				return nil, fmt.Errorf("cannot settle run %s: %w", r.ID, err)
+			}
+			r.Status, r.Error, r.FinishedAt = "interrupted", reason, now()
+			for i := range r.Questions {
+				if r.Questions[i].Status == "resolving" || r.Questions[i].Status == "needs_user" {
+					r.Questions[i].Status = "expired"
+					r.Questions[i].Reason = "Recovery was refused and the native session was stopped."
+					r.Questions[i].UpdatedAt = r.FinishedAt
+				}
+			}
+			for i := range r.Phases {
+				if r.Phases[i].Status == "running" {
+					r.Phases[i].Status, r.Phases[i].Error, r.Phases[i].FinishedAt = "interrupted", reason, r.FinishedAt
+				}
+			}
+			if err := e.save(r, "", "run", "interrupted", map[string]string{"error": reason}); err != nil {
+				return nil, err
+			}
+			return e, nil
 		}
 		if err := errors.Join(e.settleCommands(r), e.settle(r)); err != nil {
 			return nil, fmt.Errorf("cannot recover run %s: %w", r.ID, err)
 		}
 		r.Status, r.Error, r.FinishedAt = "interrupted", "interrupted by factory restart", now()
+		for j := range r.Questions {
+			if r.Questions[j].Status == "resolving" || r.Questions[j].Status == "needs_user" {
+				r.Questions[j].Status = "expired"
+				r.Questions[j].Reason = "Factory restarted; the original run was interrupted. Start a new run to continue."
+				r.Questions[j].UpdatedAt = r.FinishedAt
+			}
+		}
 		for j := range r.Phases {
 			if r.Phases[j].Status == "running" {
 				r.Phases[j].Status = "interrupted"
@@ -156,7 +239,7 @@ func (e *Engine) Start(req model.StartRequest) (model.Run, error) {
 	if e.active != "" {
 		return model.Run{}, ErrBusy
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(e.cfg.TimeoutSeconds)*time.Second)
+	ctx, cancel := newExecutionContext(time.Duration(e.cfg.TimeoutSeconds) * time.Second)
 	if wf.Commits {
 		if err := requireClean(ctx, e.cfg.ProjectDir); err != nil {
 			cancel()
@@ -178,7 +261,13 @@ func (e *Engine) Start(req model.StartRequest) (model.Run, error) {
 		cancel()
 		return model.Run{}, err
 	}
-	r := model.Run{ID: runID, Workflow: req.Workflow, Prompt: req.Prompt, Agent: req.Agent, ProjectDir: e.cfg.ProjectDir, ArtifactDir: dir, Status: "running", CreatedAt: now(), Runtime: e.runtimeID(), Baseline: snapshot.Head, Sessions: map[string]string{}, Phases: []model.Phase{}}
+	key, err := e.configFingerprint()
+	if err != nil {
+		cancel()
+		return model.Run{}, err
+	}
+	r := model.Run{ID: runID, Workflow: req.Workflow, Prompt: req.Prompt, Agent: req.Agent, ProjectDir: e.cfg.ProjectDir, ArtifactDir: dir, Status: "running", CreatedAt: now(), Runtime: e.runtimeID(), Baseline: snapshot.Head, Sessions: map[string]string{}, Phases: []model.Phase{}, Checkpoint: &model.Checkpoint{Version: 2, Fingerprint: key, Initial: snapshot, Current: snapshot, Remaining: int64(ctx.left())}}
+	e.budget, e.tree, e.position, e.suspend, e.cancelling = ctx, snapshot, 0, false, false
 	if err = e.save(&r, "", "run", "started", map[string]string{"workflow": req.Workflow}); err != nil {
 		cancel()
 		e.active, e.closeErr = r.ID, err
@@ -187,6 +276,8 @@ func (e *Engine) Start(req model.StartRequest) (model.Run, error) {
 	e.active, e.cancel, e.done = r.ID, cancel, make(chan struct{})
 	worker := r
 	worker.Sessions = make(map[string]string)
+	checkpoint := *r.Checkpoint
+	worker.Checkpoint = &checkpoint
 	go e.run(ctx, worker, snapshot)
 	return r, nil
 }
@@ -197,12 +288,17 @@ func (e *Engine) Cancel(id string) error {
 	if e.active != id || e.cancel == nil {
 		return store.ErrNotFound
 	}
+	e.suspend = false
+	e.cancelling = true
 	e.cancel()
 	return nil
 }
 func (e *Engine) Close() error {
 	e.mu.Lock()
 	e.closed = true
+	if e.cancel != nil && !e.cancelling && (e.budget == nil || e.budget.Err() == nil) {
+		e.suspend = true
+	}
 	cancel, done := e.cancel, e.done
 	e.mu.Unlock()
 	if cancel != nil {
@@ -218,7 +314,25 @@ func (e *Engine) Close() error {
 
 func (e *Engine) run(ctx context.Context, r model.Run, baseline treeState) {
 	e.tree = baseline
+	e.position = 0
+	ctx = withBudget(ctx, e.budget)
 	err := e.execute(ctx, &r, baseline)
+	if e.suspending() && errors.Is(ctx.Err(), context.Canceled) && (err == nil || errors.Is(err, context.Canceled)) && r.Checkpoint != nil {
+		phases := r.Checkpoint.Phases
+		if len(phases) == 0 || phases[len(phases)-1].Finished || phases[len(phases)-1].Kind == "agent" && phases[len(phases)-1].Message != "" {
+			if se := e.save(&r, "", "run", "suspended", nil); se != nil {
+				e.mu.Lock()
+				e.closeErr = se
+				e.mu.Unlock()
+			}
+			e.mu.Lock()
+			e.active, e.cancel = "", nil
+			close(e.done)
+			e.mu.Unlock()
+			return
+		}
+		err = errors.Join(err, errors.New("active local phase outcome unknown; not rerun"))
+	}
 	settled := true
 	if err != nil || ctx.Err() != nil {
 		if se := errors.Join(e.settleCommands(&r), e.settle(&r)); se != nil {

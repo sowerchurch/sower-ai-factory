@@ -3,6 +3,7 @@ package factory
 import (
 	"context"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -12,13 +13,11 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+
+	"github.com/sowerchurch/sower-ai-factory/internal/model"
 )
 
-type treeState struct {
-	Head  string
-	Index string
-	Files map[string]string
-}
+type treeState = model.TreeState
 
 type commitRequest struct {
 	Root, Message    string
@@ -91,9 +90,28 @@ func fileEvidence(root, name string) (string, error) {
 
 func takeSnapshot(ctx context.Context, root string) (treeState, error) {
 	var state treeState
-	head, err := gitOutput(ctx, root, "rev-parse", "--verify", "HEAD")
-	if err != nil {
-		return state, err
+	head, headErr := gitOutput(ctx, root, "rev-parse", "--verify", "HEAD^{commit}")
+	ref, refErr := gitOutput(ctx, root, "symbolic-ref", "-q", "HEAD")
+	if refErr == nil {
+		state.HeadRef = strings.TrimSpace(ref)
+		if !strings.HasPrefix(state.HeadRef, "refs/heads/") {
+			return state, fmt.Errorf("HEAD does not reference a branch")
+		}
+		if _, err := gitOutput(ctx, root, "check-ref-format", state.HeadRef); err != nil {
+			return state, err
+		}
+	} else {
+		var exit *exec.ExitError
+		if !errors.As(refErr, &exit) || exit.ExitCode() != 1 || headErr != nil || ctx.Err() != nil {
+			return state, refErr
+		}
+	}
+	if headErr != nil {
+		_, err := gitOutput(ctx, root, "show-ref", "--verify", "--quiet", state.HeadRef)
+		var exit *exec.ExitError
+		if state.HeadRef == "" || !errors.As(err, &exit) || exit.ExitCode() != 1 || ctx.Err() != nil {
+			return state, headErr
+		}
 	}
 	index, err := gitOutput(ctx, root, "ls-files", "--stage", "-z")
 	if err != nil {
@@ -152,7 +170,7 @@ func protectedPath(name string) bool {
 
 func validateWrites(root, role string, before, after treeState) []string {
 	var violations []string
-	if before.Head != after.Head {
+	if before.Head != after.Head || before.HeadRef != after.HeadRef {
 		violations = append(violations, "HEAD changed")
 	}
 	if before.Index != after.Index {
@@ -248,7 +266,7 @@ func commitOwned(ctx context.Context, req commitRequest) (string, error) {
 	if !reflect.DeepEqual(current, req.Expected) {
 		return "", fmt.Errorf("worktree changed after verification")
 	}
-	if req.Before.Head != req.Expected.Head || req.Before.Index != req.Expected.Index {
+	if req.Before.Head != req.Expected.Head || req.Before.HeadRef != req.Expected.HeadRef || req.Before.Index != req.Expected.Index {
 		return "", fmt.Errorf("HEAD or index changed since baseline")
 	}
 	paths := changedPaths(req.Before, req.Expected)
@@ -263,7 +281,7 @@ func commitOwned(ctx context.Context, req commitRequest) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if staged.Head != req.Expected.Head || !reflect.DeepEqual(staged.Files, req.Expected.Files) {
+	if staged.Head != req.Expected.Head || staged.HeadRef != req.Expected.HeadRef || !reflect.DeepEqual(staged.Files, req.Expected.Files) {
 		return "", fmt.Errorf("worktree or HEAD changed while staging")
 	}
 	names, err := gitOutput(ctx, req.Root, "diff", "--cached", "--name-only", "--no-renames", "-z")
@@ -285,11 +303,15 @@ func commitOwned(ctx context.Context, req commitRequest) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	parent, err := gitOutput(ctx, req.Root, "rev-parse", "HEAD^")
+	parents, err := gitOutput(ctx, req.Root, "rev-list", "--parents", "-n", "1", committed.Head)
 	if err != nil {
 		return "", err
 	}
-	if strings.TrimSpace(parent) != req.Expected.Head || committed.Index != staged.Index || !reflect.DeepEqual(committed.Files, req.Expected.Files) {
+	wantParents := []string{committed.Head}
+	if req.Expected.Head != "" {
+		wantParents = append(wantParents, req.Expected.Head)
+	}
+	if !reflect.DeepEqual(strings.Fields(parents), wantParents) || committed.HeadRef != req.Expected.HeadRef || committed.Index != staged.Index || !reflect.DeepEqual(committed.Files, req.Expected.Files) {
 		return "", fmt.Errorf("commit or worktree changed during commit")
 	}
 	if _, err := gitOutput(ctx, req.Root, "diff", "--cached", "--quiet"); err != nil {
