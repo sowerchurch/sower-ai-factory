@@ -1,0 +1,28 @@
+{
+  "jira": {
+    "enabled": true,
+    "site_url": "https://example.atlassian.net",
+    "email": "connector@example.com",
+    "board_ids": [1],
+    "mappings": [
+      {
+        "local_status": "Done",
+        "jira_status_id": "10002"
+      }
+    ],
+    "poll_seconds": 60
+  },
+  "multica": {
+    "enabled": true,
+    "api_url": "https://api.multica.ai",
+    "workspace": "workspace-id",
+    "project": "existing-project-id",
+    "agent": "agent-id",
+    "trigger_status": "done",
+    "target_status": "Done",
+    "auto_import_enabled": true,
+    "auto_import_mode": "label",
+    "auto_import_label": "sower-ready",
+    "poll_seconds": 60
+  }
+}

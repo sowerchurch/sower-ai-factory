@@ -1,16 +1,14 @@
-// Package cli bootstraps the local factory application.
 package cli
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"os"
-	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"strings"
@@ -18,246 +16,280 @@ import (
 	"time"
 
 	"github.com/sowerchurch/sower-ai-factory/internal/config"
-	"github.com/sowerchurch/sower-ai-factory/internal/factory"
-	"github.com/sowerchurch/sower-ai-factory/internal/model"
-	"github.com/sowerchurch/sower-ai-factory/internal/opencode"
+	"github.com/sowerchurch/sower-ai-factory/internal/jira"
+	"github.com/sowerchurch/sower-ai-factory/internal/multica"
 	"github.com/sowerchurch/sower-ai-factory/internal/store"
-	"github.com/sowerchurch/sower-ai-factory/internal/web"
 )
 
 type Options struct{ Version, Commit string }
 
+// httpClientForCLI is nil in production and lets same-package integration tests
+// trust their local TLS fixtures without weakening production TLS verification.
+var httpClientForCLI func() *http.Client
+
+const helpText = `Usage: sower-factory <command> [flags]
+Commands: sync, run, import ISSUE_ID, status, check, help, version
+Flags: --config FILE (strict JSON {jira,multica}), --state-dir DIR, --interval seconds (run only)
+Secrets are read only from SOWER_JIRA_TOKEN and SOWER_MULTICA_TOKEN or saved credentials.
+Enabled sync/import requires Jira enabled with board_ids and Multica enabled with project;
+configure both trigger_status and target_status for Multica completion transitions.`
+
 func Execute(args []string, out, errOut io.Writer, options ...Options) error {
-	build := Options{"dev", "unknown"}
+	b := Options{"dev", "unknown"}
 	if len(options) > 0 {
-		build = options[0]
+		b = options[0]
 	}
 	if len(args) == 0 || args[0] == "help" || args[0] == "--help" || args[0] == "-h" {
-		_, err := fmt.Fprintln(out, "Usage: sower-factory web [flags]\nCommands: web, help, version")
-		return err
+		_, e := fmt.Fprintln(out, helpText)
+		return e
 	}
-	if args[0] == "version" || args[0] == "--version" || args[0] == "-version" {
+	if args[0] == "version" || args[0] == "--version" {
 		if len(args) != 1 {
 			return errors.New("version accepts no arguments")
 		}
-		_, err := fmt.Fprintf(out, "sower-factory %s (%s)\n", build.Version, build.Commit)
-		return err
+		_, e := fmt.Fprintf(out, "sower-factory %s (%s)\n", b.Version, b.Commit)
+		return e
 	}
-	if args[0] != "web" {
-		return fmt.Errorf("unknown command %q (see --help)", args[0])
+	cmd := args[0]
+	if cmd != "sync" && cmd != "run" && cmd != "import" && cmd != "status" && cmd != "check" {
+		return fmt.Errorf("unknown command %q (see help)", cmd)
 	}
-	fs := flag.NewFlagSet("web", flag.ContinueOnError)
-	fs.SetOutput(errOut)
-	var flags model.Config
-	var path string
-	fs.StringVar(&flags.ProjectDir, "project-dir", "", "Git repository root")
-	fs.StringVar(&flags.Listen, "listen", "", "loopback listener")
-	fs.StringVar(&flags.StateDir, "state-dir", "", "private state directory")
-	fs.StringVar(&path, "config", "", "web JSON configuration")
-	fs.StringVar(&flags.OpenCodeURL, "opencode-url", "", "OpenCode server URL")
-	fs.StringVar(&flags.OpenCodeBin, "opencode-bin", "", "OpenCode executable")
-	fs.StringVar(&flags.Model, "model", "", "provider/model")
-	fs.StringVar(&flags.TestCommand, "test-command", "", "test command")
-	fs.StringVar(&flags.QualityCommand, "quality-command", "", "quality command")
-	fs.IntVar(&flags.TimeoutSeconds, "timeout", 0, "run timeout in seconds")
-	fs.IntVar(&flags.MaxAttempts, "max-attempts", 0, "maximum attempts")
-	if err := fs.Parse(args[1:]); err != nil {
-		if errors.Is(err, flag.ErrHelp) {
-			return nil
+	fs := flag.NewFlagSet(cmd, flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	for _, a := range args[1:] {
+		if a == "--help" || a == "-h" {
+			_, e := fmt.Fprintf(out, "Usage: sower-factory %s [flags]", cmd)
+			if cmd == "import" {
+				_, e = fmt.Fprintf(out, " ISSUE_ID")
+			}
+			if e == nil {
+				_, e = fmt.Fprintln(out, "\nFlags: --config FILE --state-dir DIR")
+			}
+			return e
 		}
-		return err
 	}
-	if fs.NArg() != 0 {
+	configPath := ""
+	stateDir := ""
+	interval := 0
+	fs.StringVar(&configPath, "config", "", "connector JSON config")
+	fs.StringVar(&stateDir, "state-dir", "", "state directory")
+	fs.IntVar(&interval, "interval", 0, "poll interval in seconds (run only)")
+	if e := fs.Parse(args[1:]); e != nil {
+		return errors.New("invalid command flags")
+	}
+	if cmd == "import" {
+		if fs.NArg() != 1 {
+			return errors.New("import requires exactly one ISSUE_ID")
+		}
+	} else if fs.NArg() != 0 {
 		return errors.New("unexpected arguments")
 	}
-	cfg := model.Config{Listen: "127.0.0.1:8787", OpenCodeBin: "opencode", TimeoutSeconds: 3600, MaxAttempts: 3}
-	if path != "" {
-		if err := config.LoadWeb(path, &cfg); err != nil {
-			return err
-		}
+	if cmd != "run" && interval != 0 {
+		return errors.New("--interval is only valid for run")
 	}
-	fs.Visit(func(f *flag.Flag) {
-		switch f.Name {
-		case "project-dir":
-			cfg.ProjectDir = flags.ProjectDir
-		case "listen":
-			cfg.Listen = flags.Listen
-		case "state-dir":
-			cfg.StateDir = flags.StateDir
-		case "opencode-url":
-			cfg.OpenCodeURL = flags.OpenCodeURL
-		case "opencode-bin":
-			cfg.OpenCodeBin = flags.OpenCodeBin
-		case "model":
-			cfg.Model = flags.Model
-		case "test-command":
-			cfg.TestCommand = flags.TestCommand
-		case "quality-command":
-			cfg.QualityCommand = flags.QualityCommand
-		case "timeout":
-			cfg.TimeoutSeconds = flags.TimeoutSeconds
-		case "max-attempts":
-			cfg.MaxAttempts = flags.MaxAttempts
-		}
-	})
-	if err := config.PrepareWeb(&cfg); err != nil {
-		return err
+	if interval != 0 && (interval < 30 || interval > 86400) {
+		return errors.New("interval must be between 30 and 86400 seconds")
 	}
-	fs.Visit(func(f *flag.Flag) {
-		switch f.Name {
-		case "test-command":
-			cfg.TestCommand = flags.TestCommand
-		case "quality-command":
-			cfg.QualityCommand = flags.QualityCommand
-		}
-	})
-	return serve(cfg, build.Version, out)
-}
-
-func serve(cfg model.Config, version string, out io.Writer) (result error) {
-	lock, err := repositoryLock(cfg)
-	if err != nil {
-		return err
-	}
-	defer func() {
-		if e := lock.Close(); result == nil {
-			result = e
-		}
-	}()
-	st, err := store.Open(cfg.StateDir)
-	if err != nil {
-		return err
-	}
-	defer func() {
-		if e := st.Close(); result == nil {
-			result = e
-		}
-	}()
-	listener, err := net.Listen("tcp", cfg.Listen)
-	if err != nil {
-		return err
-	}
-	defer listener.Close()
-	runtime := opencode.New(opencode.Config{URL: cfg.OpenCodeURL, Token: cfg.OpenCodeToken, Binary: cfg.OpenCodeBin, Directory: cfg.ProjectDir})
-	engine, err := factory.New(context.Background(), cfg, st, runtime)
-	if err != nil {
-		return err
-	}
-	defer func() {
-		if e := engine.Close(); result == nil {
-			result = e
-		}
-	}()
-	server := &http.Server{Handler: web.New(cfg, version, engine, st, runtime, listener.Addr()), ReadHeaderTimeout: 5 * time.Second}
-	if _, err = fmt.Fprintf(out, "http://%s\n", listener.Addr()); err != nil {
-		return err
-	}
-	done := make(chan error, 1)
-	go func() { done <- server.Serve(listener) }()
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-	select {
-	case err = <-done:
-		if !errors.Is(err, http.ErrServerClosed) {
-			return err
-		}
-		return nil
-	case <-ctx.Done():
-		shutdown, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		if err = server.Shutdown(shutdown); err != nil {
-			_ = server.Close()
-			return err
-		}
-		err = <-done
-		if err != nil && !errors.Is(err, http.ErrServerClosed) {
-			return err
-		}
-		return nil
-	}
-}
-
-func repositoryLock(cfg model.Config) (*os.File, error) {
-	b, err := exec.Command("git", "-C", cfg.ProjectDir, "rev-parse", "--git-path", "sower-factory-web.lock").Output()
-	if err != nil {
-		return nil, fmt.Errorf("git lock path: %w", err)
-	}
-	path := strings.TrimSpace(string(b))
-	if !filepath.IsAbs(path) {
-		path = filepath.Join(cfg.ProjectDir, path)
-	}
-	if err = store.SafePath(path); err != nil {
-		return nil, err
-	}
-	fd, err := syscall.Open(path, syscall.O_CREAT|syscall.O_RDWR|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0600)
-	if err != nil {
-		return nil, err
-	}
-	f := os.NewFile(uintptr(fd), path)
-	fail := func(e error) (*os.File, error) { f.Close(); return nil, e }
-	st, err := f.Stat()
-	if err != nil {
-		return fail(err)
-	}
-	if !st.Mode().IsRegular() {
-		return fail(errors.New("repository lock must be a regular file"))
-	}
-	if stat, ok := st.Sys().(*syscall.Stat_t); ok && stat.Nlink != 1 {
-		return fail(errors.New("repository lock must not be hard linked"))
-	}
-	if err = f.Chmod(0600); err != nil {
-		return fail(err)
-	}
-	if err = syscall.Flock(fd, syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-		return fail(errors.New("another sower-factory web process holds the repository lock"))
-	}
-	old, err := io.ReadAll(io.LimitReader(f, 4097))
-	if err != nil {
-		return fail(err)
-	}
-	if len(old) > 4096 {
-		return fail(errors.New("invalid repository lock identity"))
-	}
-	previous := strings.TrimSpace(string(old))
-	if previous != "" && previous != cfg.StateDir {
-		if !filepath.IsAbs(previous) {
-			return fail(errors.New("unknown previous state directory; use the original --state-dir"))
-		}
-		if err = store.SafePath(previous); err != nil {
-			return fail(fmt.Errorf("previous state directory: %w", err))
-		}
-		if st, e := os.Lstat(filepath.Join(previous, "web.sqlite3")); e != nil || !st.Mode().IsRegular() {
-			return fail(fmt.Errorf("previous state unavailable; restart with --state-dir %s", previous))
-		}
-		prior, e := store.Open(previous)
+	defaultState := stateDir == ""
+	if defaultState {
+		base, e := os.UserConfigDir()
 		if e != nil {
-			return fail(fmt.Errorf("cannot inspect previous --state-dir %s: %w", previous, e))
+			return e
 		}
-		runs, e := prior.List()
-		closeErr := prior.Close()
-		if e == nil {
-			e = closeErr
+		stateDir = filepath.Join(base, "sower-ai-factory", "connector")
+	}
+	stateDir, e := filepath.Abs(stateDir)
+	if e != nil {
+		return e
+	}
+	if e = store.SafePath(stateDir); e != nil {
+		return e
+	}
+	if defaultState {
+		base, _ := os.UserConfigDir()
+		legacy, _ := filepath.Glob(filepath.Join(base, "sower-ai-factory", "web", "*", "web.sqlite3"))
+		if len(legacy) > 0 && !fileExists(filepath.Join(stateDir, "web.sqlite3")) {
+			profiles := make([]string, 0, len(legacy))
+			for _, p := range legacy {
+				profiles = append(profiles, filepath.Dir(p))
+			}
+			return fmt.Errorf("legacy web state detected; select the intended profile with --state-dir: %s", strings.Join(profiles, ", "))
 		}
-		if e != nil {
-			return fail(e)
+	}
+	st, e := store.Open(stateDir)
+	if e != nil {
+		return e
+	}
+	defer st.Close()
+	js := jira.New(st)
+	if e = js.InitError(); e != nil {
+		return errors.New("Jira state unavailable")
+	}
+	ms := multica.New(st, js)
+	if httpClientForCLI != nil {
+		client := httpClientForCLI()
+		js.SetHTTPClient(client)
+		ms.SetHTTPClient(client)
+	}
+	if cmd == "status" && configPath != "" {
+		return errors.New("status is read-only and does not accept --config")
+	}
+	if configPath != "" {
+		cf, err := config.LoadConnector(configPath)
+		if err != nil {
+			e = err
+			return e
 		}
-		for _, r := range runs {
-			if r.Status == "running" || r.Status == "waiting_for_connection" {
-				return fail(fmt.Errorf("previous run may be active; restart with --state-dir %s", previous))
+		if tok := os.Getenv("SOWER_JIRA_TOKEN"); tok != "" {
+			if _, e = js.SetToken(tok); e != nil {
+				return e
+			}
+		}
+		if tok := os.Getenv("SOWER_MULTICA_TOKEN"); tok != "" {
+			if _, e = ms.SetToken(tok); e != nil {
+				return e
+			}
+		}
+		if _, e = js.Save(cf.Jira); e != nil {
+			return e
+		}
+		if _, e = ms.SaveConfig(cf.Multica); e != nil {
+			return e
+		}
+	} else {
+		if cmd != "status" {
+			if tok := os.Getenv("SOWER_JIRA_TOKEN"); tok != "" {
+				if _, e = js.SetToken(tok); e != nil {
+					return e
+				}
+			}
+			if tok := os.Getenv("SOWER_MULTICA_TOKEN"); tok != "" {
+				if _, e = ms.SetToken(tok); e != nil {
+					return e
+				}
 			}
 		}
 	}
-	if _, err = f.Seek(0, 0); err != nil {
-		return fail(err)
+	if cmd == "status" {
+		return json.NewEncoder(out).Encode(struct {
+			Jira    jira.State    `json:"jira"`
+			Multica multica.State `json:"multica"`
+		}{js.Snapshot(), ms.Snapshot()})
 	}
-	if _, err = f.WriteString(cfg.StateDir + "\n"); err != nil {
-		return fail(err)
+	validate := func() error {
+		jc, mc := js.Snapshot().Config, ms.Snapshot().Config
+		if !jc.Enabled || !mc.Enabled || len(jc.BoardIDs) == 0 || strings.TrimSpace(mc.Project) == "" {
+			return errors.New("sync/import requires enabled Jira with board_ids and enabled Multica with project")
+		}
+		if strings.TrimSpace(mc.TriggerStatus) == "" || strings.TrimSpace(mc.TargetStatus) == "" {
+			return errors.New("sync/import requires nonempty Multica trigger_status and target_status")
+		}
+		return nil
 	}
-	if err = f.Truncate(int64(len(cfg.StateDir) + 1)); err != nil {
-		return fail(err)
+	if cmd == "check" {
+		if !js.Snapshot().Config.Enabled && !ms.Snapshot().Config.Enabled {
+			return errors.New("integrations are not configured")
+		}
+		ctx, c := context.WithTimeout(context.Background(), 30*time.Second)
+		defer c()
+		jc := js.Snapshot().Config
+		if jc.Enabled && (jc.SiteURL == "" || jc.Email == "" || !js.TokenConfigured() || len(jc.BoardIDs) == 0) {
+			return errors.New("Jira connection is not configured")
+		}
+		if jc.Enabled {
+			if err := js.TestConnection(ctx); err != nil {
+				return errors.New("Jira connectivity check failed")
+			}
+		}
+		if ms.Snapshot().Config.Enabled {
+			if e = ms.TestConnection(ctx); e != nil {
+				return errors.New("Multica connectivity check failed")
+			}
+		}
+		_, e = fmt.Fprintln(out, "ok")
+		return e
 	}
-	if err = f.Sync(); err != nil {
-		return fail(err)
+	executeSync := func(ctx context.Context) error {
+		if e := validate(); e != nil {
+			return e
+		}
+		s := js.Sync(ctx)
+		if s.Error != "" {
+			return errors.New("Jira sync failed; Multica dispatch skipped")
+		}
+		m := ms.Sync(ctx)
+		if m.Error != "" {
+			return errors.New(m.Error)
+		}
+		for _, x := range m.Mappings {
+			if x.EpicID != "" && x.ParentEpicID == "" {
+				continue
+			}
+			if x.State != "created" {
+				return fmt.Errorf("Multica issue %s requires attention (state %s): %s", x.IssueKey, x.State, x.Error)
+			}
+		}
+		return nil
 	}
-	return f, nil
+	if cmd == "import" {
+		if e = validate(); e != nil {
+			return e
+		}
+		ctx, c := context.WithTimeout(context.Background(), 60*time.Second)
+		defer c()
+		s := js.Sync(ctx)
+		if s.Error != "" {
+			return errors.New("Jira sync failed; import skipped")
+		}
+		state, err := ms.Import(ctx, fs.Arg(0))
+		if err != nil {
+			return err
+		}
+		return json.NewEncoder(out).Encode(state)
+	}
+	if cmd == "sync" {
+		ctx, c := context.WithTimeout(context.Background(), 60*time.Second)
+		defer c()
+		if err := executeSync(ctx); err != nil {
+			return err
+		}
+		return json.NewEncoder(out).Encode(struct {
+			Jira    jira.State    `json:"jira"`
+			Multica multica.State `json:"multica"`
+		}{js.Snapshot(), ms.Snapshot()})
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	first, cancel := context.WithTimeout(ctx, 60*time.Second)
+	e = executeSync(first)
+	cancel()
+	if e != nil {
+		return e
+	}
+	seconds := interval
+	if seconds == 0 {
+		seconds = js.Snapshot().Config.PollSeconds
+		if ms.Snapshot().Config.PollSeconds > seconds {
+			seconds = ms.Snapshot().Config.PollSeconds
+		}
+		if seconds < 30 {
+			seconds = 60
+		}
+	}
+	for {
+		t := time.NewTimer(time.Duration(seconds) * time.Second)
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return nil
+		case <-t.C:
+		}
+		c, cancel := context.WithTimeout(ctx, 60*time.Second)
+		e = executeSync(c)
+		cancel()
+		if e != nil {
+			return e
+		}
+	}
 }
+func fileExists(p string) bool { st, e := os.Stat(p); return e == nil && st.Mode().IsRegular() }

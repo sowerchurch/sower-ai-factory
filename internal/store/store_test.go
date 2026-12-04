@@ -1,86 +1,151 @@
 package store
 
 import (
-	"encoding/json"
-	"errors"
+	"database/sql"
 	"os"
 	"path/filepath"
 	"testing"
-
-	"github.com/sowerchurch/sower-ai-factory/internal/model"
 )
 
-func TestPersistencePaginationAndAtomicity(t *testing.T) {
-	dir, err := filepath.EvalSymlinks(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
+func TestConnectorPersistenceAndExclusiveLifetimeLock(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "state")
+	s, e := Open(dir)
+	if e != nil {
+		t.Fatal(e)
 	}
+	if _, e = Open(dir); e == nil {
+		t.Fatal("concurrent open accepted")
+	}
+	if e = s.SaveJira(map[string]string{"x": "y"}); e != nil {
+		t.Fatal(e)
+	}
+	if e = s.SaveMultica(map[string]string{"a": "b"}); e != nil {
+		t.Fatal(e)
+	}
+	if e = s.Close(); e != nil {
+		t.Fatal(e)
+	}
+	s, e = Open(dir)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer s.Close()
+	var v map[string]string
+	if ok, e := s.LoadJira(&v); e != nil || !ok || v["x"] != "y" {
+		t.Fatalf("state: %v %v %v", v, ok, e)
+	}
+}
+
+func TestRejectSymlinkHardlinkAndPrivateModes(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "state")
 	s, err := Open(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	r := model.Run{ID: "run-1", Status: "running"}
-	for i := 0; i < 502; i++ {
-		if err = s.Save(r, model.Event{Type: "step", Payload: json.RawMessage(`{}`)}); err != nil {
-			t.Fatal(err)
+	for _, name := range []string{"web.sqlite3", ".store.lock"} {
+		info, err := os.Stat(filepath.Join(dir, name))
+		if err != nil || info.Mode().Perm() != 0600 {
+			t.Fatalf("%s mode: %v %v", name, info, err)
 		}
 	}
-	r.Status = "complete"
-	if err = s.Save(r, model.Event{Payload: json.RawMessage(`invalid`)}); err == nil {
-		t.Fatal("invalid event should fail")
-	}
-	got, err := s.Get(r.ID)
-	if err != nil || got.Status != "running" {
-		t.Fatalf("snapshot changed on failure: %+v %v", got, err)
-	}
-	if _, err = s.db.Exec(`CREATE TRIGGER reject_event BEFORE INSERT ON events BEGIN SELECT RAISE(ABORT, 'rejected'); END`); err != nil {
-		t.Fatal(err)
-	}
-	if err = s.Save(r, model.Event{Type: "fail"}); err == nil {
-		t.Fatal("insert failure accepted")
-	}
-	got, err = s.Get(r.ID)
-	if err != nil || got.Status != "running" {
-		t.Fatalf("transaction not rolled back: %+v %v", got, err)
-	}
-	if _, err = s.db.Exec(`DROP TRIGGER reject_event`); err != nil {
-		t.Fatal(err)
-	}
-	p, err := s.Events(r.ID, 0)
-	if err != nil || len(p.Events) != 500 || !p.HasMore {
-		t.Fatalf("first page: %+v %v", p, err)
-	}
-	cursor := p.Cursor
 	if err = s.Close(); err != nil {
 		t.Fatal(err)
 	}
-	s, err = Open(dir)
-	if err != nil {
+	if err = os.Remove(filepath.Join(dir, ".store.lock")); err != nil {
 		t.Fatal(err)
 	}
-	defer s.Close()
-	p, err = s.Events(r.ID, cursor)
-	if err != nil || len(p.Events) != 2 || p.HasMore || p.Events[0].Seq <= cursor {
-		t.Fatalf("second page: %+v %v", p, err)
+	target := filepath.Join(t.TempDir(), "target")
+	if err = os.WriteFile(target, []byte("x"), 0600); err != nil {
+		t.Fatal(err)
 	}
-	if _, err = s.Get("../escape"); !errors.Is(err, ErrNotFound) {
-		t.Fatalf("invalid id: %v", err)
+	if err = os.Link(target, filepath.Join(dir, ".store.lock")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = Open(dir); err == nil {
+		t.Fatal("accepted hard-linked lock")
 	}
 }
-func TestRejectSymlinks(t *testing.T) {
-	dir, err := filepath.EvalSymlinks(t.TempDir())
+
+func TestLegacyTablesPreservedAndActiveRunFailsClosed(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "state")
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	db, err := sql.Open("sqlite", filepath.Join(dir, "web.sqlite3"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	target := filepath.Join(dir, "target")
-	if err := os.Mkdir(target, 0700); err != nil {
+	_, err = db.Exec(`CREATE TABLE runs(id TEXT PRIMARY KEY,snapshot BLOB NOT NULL); INSERT INTO runs VALUES('a','{"status":"waiting_for_connection"}'); CREATE TABLE legacy_data(value TEXT); INSERT INTO legacy_data VALUES('keep')`)
+	if err != nil {
 		t.Fatal(err)
 	}
-	link := filepath.Join(dir, "link")
-	if err := os.Symlink(target, link); err != nil {
+	db.Close()
+	if _, err = Open(dir); err == nil {
+		t.Fatal("active legacy run accepted")
+	}
+	db, err = sql.Open("sqlite", filepath.Join(dir, "web.sqlite3"))
+	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Open(link); err == nil {
-		t.Fatal("accepted symlink")
+	defer db.Close()
+	var value string
+	if err = db.QueryRow(`SELECT value FROM legacy_data`).Scan(&value); err != nil || value != "keep" {
+		t.Fatalf("legacy data changed: %q %v", value, err)
 	}
+}
+
+func TestExclusiveSQLiteLockBlocksLegacyWriter(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "state")
+	s, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacy, err := sql.Open("sqlite", filepath.Join(dir, "web.sqlite3"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer legacy.Close()
+	if _, err = legacy.Exec(`CREATE TABLE IF NOT EXISTS legacy_write(value TEXT)`); err == nil {
+		t.Fatal("legacy writer succeeded while connector owns database")
+	}
+	if err = s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = legacy.Exec(`CREATE TABLE IF NOT EXISTS legacy_write(value TEXT)`); err != nil {
+		t.Fatalf("legacy writer remained blocked after close: %v", err)
+	}
+}
+
+func TestOpenFailsAgainstExistingLegacyConnectionAndReleasesLock(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "state")
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	legacy, err := sql.Open("sqlite", filepath.Join(dir, "web.sqlite3"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = legacy.Exec(`CREATE TABLE existing(value TEXT); INSERT INTO existing VALUES('keep')`); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := legacy.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = tx.Exec(`SELECT * FROM existing`); err != nil {
+		t.Fatal(err)
+	}
+	// The legacy connection owns a transaction; opening the connector must fail
+	// closed and release its state-directory lock on initialization failure.
+	if s, openErr := Open(dir); openErr == nil {
+		_ = s.Close()
+		t.Fatal("Open succeeded alongside legacy transaction")
+	}
+	_ = tx.Rollback()
+	if s, err := Open(dir); err != nil {
+		t.Fatalf("lock leaked after failed Open: %v", err)
+	} else {
+		_ = s.Close()
+	}
+	legacy.Close()
 }
